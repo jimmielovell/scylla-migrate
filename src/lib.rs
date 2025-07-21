@@ -25,6 +25,7 @@ pub mod migration;
 
 use crate::migration::{AppliedMigration, Migration};
 use anyhow::{Context, Result};
+use console::style;
 use scylla::client::session::Session;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -162,6 +163,46 @@ impl<'a> Migrator<'a> {
 
         migration.run(self.session).await?;
         self.remove_migration(migration).await?;
+        Ok(())
+    }
+
+    pub async fn run(&self) -> Result<()> {
+        let keyspace = self
+            .session
+            .get_keyspace()
+            .map_or("public".to_owned(), |ks| (*ks).clone());
+        self.create_keyspace(&keyspace).await?;
+        self.create_migration_table().await?;
+
+        let up_migrations = self
+            .load_migrations()
+            .await?
+            .into_iter()
+            .filter(|m| m.is_up());
+        let applied_migrations = self.get_applied_migrations().await?;
+        for migration in up_migrations {
+            if let Some(applied) = applied_migrations.get(&migration.version) {
+                if applied.checksum.as_ref() == migration.checksum.as_ref() {
+                    continue;
+                } else {
+                    // Checksum different - run the migration again as it might have new statements
+                    println!(
+                        "Migration {} has changes, applying updates",
+                        migration.description
+                    );
+                }
+            }
+
+            // Either migration hasn't been applied or has changes
+            self.apply(&migration).await?;
+            println!(
+                "Applied {}/{} {}",
+                style(migration.version).cyan(),
+                style(migration.r#type.label()).green(),
+                migration.description
+            );
+        }
+
         Ok(())
     }
 }
