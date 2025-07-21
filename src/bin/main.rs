@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser};
+use console::style;
 use scylla::client::session_builder::SessionBuilder;
 use scylla_migrate::migration::Migration;
 use scylla_migrate::{migration::MigrationType, Migrator};
@@ -87,6 +88,7 @@ async fn main() -> Result<()> {
                 (true, _) => false,
                 (_, true) => true,
                 _ => {
+                    // Infer latest migration type
                     let migrations = Migration::load_migrations(&source).await?;
                     migrations
                         .last()
@@ -225,8 +227,11 @@ async fn run_migrations(
         };
         let status = dry_run.then(|| "Can apply").unwrap_or("Applied");
         println!(
-            "{} {}/migrate {}",
-            status, migration.version, migration.description
+            "{} {}/{} {}",
+            status,
+            style(migration.version).cyan(),
+            style(migration.r#type.label()).green(),
+            migration.description
         );
     }
 
@@ -289,8 +294,11 @@ async fn revert_migrations(
     };
     let status = dry_run.then(|| "Can apply").unwrap_or("Applied");
     println!(
-        "{} {}/migrate {}",
-        status, migration.version, migration.description
+        "{} {}/{} {}",
+        status,
+        style(migration.version).cyan(),
+        style(migration.r#type.label()).green(),
+        migration.description
     );
 
     Ok(())
@@ -324,15 +332,20 @@ async fn list_migrations(
         }
         let status = if let Some(applied) = applied_migrations.get(&migration.version) {
             if applied.checksum.as_ref() == migration.checksum.as_ref() {
-                "Applied".to_string()
+                style("Applied").green()
             } else {
-                "Applied (Checksum mismatch)".to_string()
+                style("Applied (Checksum mismatch)").red()
             }
         } else {
-            "Pending".to_string()
+            style("Pending").yellow()
         };
 
-        println!("{}/{} {}", migration.version, status, migration.description);
+        println!(
+            "{}/{} {}",
+            style(migration.version).cyan(),
+            status,
+            migration.description
+        );
     }
 
     Ok(())

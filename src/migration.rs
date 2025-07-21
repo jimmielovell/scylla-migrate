@@ -146,6 +146,14 @@ impl MigrationType {
         }
     }
 
+    pub fn label(&self) -> &'static str {
+        match self {
+            MigrationType::Simple => "migrate",
+            MigrationType::ReversibleUp => "migrate",
+            MigrationType::ReversibleDown => "revert",
+        }
+    }
+
     pub fn file_contents(&self) -> &'static str {
         match self {
             MigrationType::Simple => "-- Add your CQL queries here\n",
