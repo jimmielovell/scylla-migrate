@@ -25,13 +25,13 @@ enum Args {
         #[arg(short, long)]
         path: Option<PathBuf>,
         /// ScyllaDB connection string
-        #[arg(short, long)]
+        #[arg(long)]
         uri: String,
         /// ScyllaDB username (optional)
-        #[arg(short, long)]
+        #[arg(long)]
         user: Option<String>,
         /// ScyllaDB password (optional)
-        #[arg(short, long)]
+        #[arg(long)]
         password: Option<String>,
     },
 }
