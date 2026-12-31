@@ -306,6 +306,8 @@ impl<'a> MigratorBuilder<'a> {
     }
 
     /// Sets the keyspace storing the migration tracking table (default: `"public"`).
+    ///
+    /// Folded to lowercase, as ScyllaDB does for unquoted identifiers.
     #[must_use]
     pub fn keyspace(mut self, keyspace: impl Into<String>) -> Self {
         self.keyspace = keyspace.into();
@@ -313,6 +315,8 @@ impl<'a> MigratorBuilder<'a> {
     }
 
     /// Sets the name of the migration tracking table (default: `"migrations"`).
+    ///
+    /// Folded to lowercase, as ScyllaDB does for unquoted identifiers.
     #[must_use]
     pub fn table(mut self, table: impl Into<String>) -> Self {
         self.table = table.into();
@@ -420,7 +424,12 @@ impl<'a> MigratorBuilder<'a> {
     /// # Errors
     /// Returns [`MigrateError::InvalidConfiguration`] if identifiers, replication settings,
     /// or lock TTL are invalid.
-    pub fn build(self) -> Result<Migrator<'a>> {
+    pub fn build(mut self) -> Result<Migrator<'a>> {
+        // Queries interpolate these names unquoted, so ScyllaDB folds them to lowercase. Lookups in
+        // `system_schema` compare exact strings and must use the same folded form.
+        self.keyspace.make_ascii_lowercase();
+        self.table.make_ascii_lowercase();
+
         validate_cql_identifier(&self.keyspace).map_err(|reason| {
             MigrateError::InvalidConfiguration {
                 kind: "keyspace",

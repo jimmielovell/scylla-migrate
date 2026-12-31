@@ -350,6 +350,26 @@ async fn baseline_and_legacy_0_1_schema_detection() {
 
 #[tokio::test]
 #[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+async fn mixed_case_tracking_names_keep_history() {
+    let session = connect_test_session().await;
+    let ks = unique_keyspace("Case").replace("sm_", "SM_");
+    let migrator = Migrator::builder(&session)
+        .migrations(vec![Migration::new(1, "v1", "-- noop")])
+        .keyspace(&ks)
+        .table("MyMigrations")
+        .build()
+        .unwrap();
+
+    assert_eq!(migrator.run().await.unwrap().applied, vec![1]);
+    let second = migrator.run().await.unwrap();
+    assert!(second.applied.is_empty());
+    assert_eq!(second.skipped, vec![1]);
+
+    drop_keyspace(&session, &ks).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
 async fn batch_blocks_execute_as_one_statement() {
     let session = connect_test_session().await;
     let ks = unique_keyspace("batch");
