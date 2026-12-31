@@ -1,10 +1,16 @@
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Parser;
+use clap::{ArgGroup, Args as ClapArgs, Parser};
+use scylla::client::execution_profile::ExecutionProfile;
+use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
-use scylla_migrate::{ChecksumMismatchPolicy, Migrator, OutOfOrderPolicy, ReplicationStrategy};
+use scylla_migrate::{
+    ChecksumMismatchPolicy, MigrationStatusEntry, Migrator, OutOfOrderPolicy, ReplicationStrategy,
+    validate_directory,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use time::OffsetDateTime;
 use time::macros::format_description;
 use tracing_subscriber::EnvFilter;
@@ -14,8 +20,8 @@ const DEFAULT_CQL_PORT: u16 = 9042;
 #[derive(Debug, Parser)]
 #[command(bin_name = "scylla-migrate")]
 #[command(version, about, long_about = None)]
-enum Args {
-    /// Add a new migration file
+enum Cli {
+    /// Add a new timestamped migration file
     Add {
         /// Name of the migration (ASCII alphanumeric, '_' or '-')
         name: String,
@@ -25,14 +31,18 @@ enum Args {
     },
     /// Run pending migrations
     Run(Box<RunArgs>),
+    /// Show the status of all migrations (applied, pending, dirty, checksum-mismatch, missing)
+    Status(Box<StatusArgs>),
+    /// Validate migration files offline (or against ScyllaDB when --uri is provided)
+    Validate(Box<ValidateArgs>),
+    /// Resolve a dirty or failed migration record (--mark-applied or --delete)
+    Resolve(Box<ResolveArgs>),
+    /// Record migrations up to a target version as applied without executing them
+    Baseline(Box<BaselineArgs>),
 }
 
-#[derive(Debug, Parser)]
-struct RunArgs {
-    /// Directory containing .cql migration files
-    #[arg(short, long, default_value = "migrations")]
-    path: PathBuf,
-
+#[derive(Debug, ClapArgs)]
+struct ConnectionArgs {
     /// ScyllaDB node address(es) or URI(s) (e.g. "127.0.0.1:9042" or "scylla://node1:9042,node2:9042")
     #[arg(
         long = "uri",
@@ -56,49 +66,21 @@ struct RunArgs {
     )]
     password: Option<String>,
 
-    /// Keyspace used to store the migration tracking table
-    #[arg(long, env = "SCYLLA_KEYSPACE", default_value = "public")]
-    keyspace: String,
+    /// Optional default session keyspace set via `Session::use_keyspace` before executing migrations
+    #[arg(long, env = "SCYLLA_DEFAULT_KEYSPACE")]
+    default_keyspace: Option<String>,
 
-    /// Table name used to track applied migrations
-    #[arg(long, default_value = "migrations")]
-    table: String,
+    /// TCP connection timeout in seconds
+    #[arg(long, default_value_t = 15)]
+    connect_timeout: u64,
 
-    /// Replication factor when creating the tracking keyspace (ignored if --dc is provided)
-    #[arg(long, default_value_t = 1)]
-    replication_factor: u32,
+    /// Default CQL request timeout in seconds
+    #[arg(long, default_value_t = 60)]
+    request_timeout: u64,
 
-    /// Explicit per-datacenter replication factor(s) in "DC:RF" format (repeatable)
-    #[arg(long = "dc", value_name = "DC:RF")]
-    datacenters: Vec<String>,
-
-    /// Do not attempt to create the tracking keyspace (useful in restricted RBAC environments)
-    #[arg(long)]
-    no_create_keyspace: bool,
-
-    /// Re-apply migrations whose checksum has changed instead of failing
-    #[arg(long)]
-    reapply_on_mismatch: bool,
-
-    /// Fail if a pending migration has a version older than the latest applied migration
-    #[arg(long)]
-    fail_on_out_of_order: bool,
-
-    /// Fail if a migration recorded in ScyllaDB is missing from the migrations directory
-    #[arg(long)]
-    fail_on_missing: bool,
-
-    /// Acquire an LWT-based distributed lock before applying migrations
-    #[arg(long)]
-    lock: bool,
-
-    /// Lease TTL in seconds for the distributed migration lock
-    #[arg(long, default_value_t = 300)]
-    lock_ttl: i32,
-
-    /// Validate migrations and print planned actions without modifying the database
-    #[arg(long)]
-    dry_run: bool,
+    /// Maximum time in seconds to wait for cluster schema agreement
+    #[arg(long, default_value_t = 60)]
+    schema_agreement_timeout: u64,
 
     /// Enable TLS using system root certificates (or --ca-cert)
     #[cfg(feature = "tls")]
@@ -121,6 +103,222 @@ struct RunArgs {
     client_key: Option<PathBuf>,
 }
 
+#[derive(Debug, ClapArgs)]
+struct OptionalConnectionArgs {
+    /// ScyllaDB node address(es) or URI(s); when omitted, validate runs offline
+    #[arg(
+        long = "uri",
+        alias = "node",
+        env = "SCYLLA_URI",
+        value_delimiter = ','
+    )]
+    uris: Vec<String>,
+
+    /// ScyllaDB username (must be provided together with --password / SCYLLA_PASSWORD)
+    #[arg(long, env = "SCYLLA_USER", requires = "password")]
+    user: Option<String>,
+
+    /// ScyllaDB password (prefer SCYLLA_PASSWORD env var over passing on the command line)
+    #[arg(
+        long,
+        env = "SCYLLA_PASSWORD",
+        requires = "user",
+        hide_env_values = true
+    )]
+    password: Option<String>,
+
+    /// TCP connection timeout in seconds
+    #[arg(long, default_value_t = 15)]
+    connect_timeout: u64,
+
+    /// Default CQL request timeout in seconds
+    #[arg(long, default_value_t = 60)]
+    request_timeout: u64,
+
+    /// Maximum time in seconds to wait for cluster schema agreement
+    #[arg(long, default_value_t = 60)]
+    schema_agreement_timeout: u64,
+
+    /// Enable TLS using system root certificates (or --ca-cert)
+    #[cfg(feature = "tls")]
+    #[arg(long, env = "SCYLLA_TLS")]
+    tls: bool,
+
+    /// Path to a PEM-encoded CA certificate bundle for TLS verification (implies --tls)
+    #[cfg(feature = "tls")]
+    #[arg(long, env = "SCYLLA_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+
+    /// Path to a PEM-encoded client certificate chain for mTLS (requires --client-key)
+    #[cfg(feature = "tls")]
+    #[arg(long, env = "SCYLLA_CLIENT_CERT", requires = "client_key")]
+    client_cert: Option<PathBuf>,
+
+    /// Path to a PEM-encoded client private key for mTLS (requires --client-cert)
+    #[cfg(feature = "tls")]
+    #[arg(long, env = "SCYLLA_CLIENT_KEY", requires = "client_cert")]
+    client_key: Option<PathBuf>,
+}
+
+impl OptionalConnectionArgs {
+    fn into_required(self) -> Option<ConnectionArgs> {
+        if self.uris.is_empty() {
+            return None;
+        }
+        Some(ConnectionArgs {
+            uris: self.uris,
+            user: self.user,
+            password: self.password,
+            default_keyspace: None,
+            connect_timeout: self.connect_timeout,
+            request_timeout: self.request_timeout,
+            schema_agreement_timeout: self.schema_agreement_timeout,
+            #[cfg(feature = "tls")]
+            tls: self.tls,
+            #[cfg(feature = "tls")]
+            ca_cert: self.ca_cert,
+            #[cfg(feature = "tls")]
+            client_cert: self.client_cert,
+            #[cfg(feature = "tls")]
+            client_key: self.client_key,
+        })
+    }
+}
+
+#[derive(Debug, ClapArgs)]
+struct TrackingArgs {
+    /// Directory containing .cql migration files
+    #[arg(short, long, default_value = "migrations")]
+    path: PathBuf,
+
+    /// Keyspace used to store the migration tracking table
+    #[arg(long, env = "SCYLLA_KEYSPACE", default_value = "public")]
+    keyspace: String,
+
+    /// Table name used to track applied migrations
+    #[arg(long, default_value = "migrations")]
+    table: String,
+
+    /// Replication factor when creating the tracking keyspace (ignored if --dc is provided)
+    #[arg(long, default_value_t = 1)]
+    replication_factor: u32,
+
+    /// Explicit per-datacenter replication factor(s) in "DC:RF" format (repeatable)
+    #[arg(long = "dc", value_name = "DC:RF")]
+    datacenters: Vec<String>,
+
+    /// Do not attempt to create the tracking keyspace (useful in restricted RBAC environments)
+    #[arg(long)]
+    no_create_keyspace: bool,
+}
+
+#[derive(Debug, Parser)]
+struct RunArgs {
+    #[command(flatten)]
+    conn: ConnectionArgs,
+
+    #[command(flatten)]
+    tracking: TrackingArgs,
+
+    /// Re-apply migrations whose checksum has changed instead of failing
+    #[arg(long)]
+    reapply_on_mismatch: bool,
+
+    /// Fail if a pending migration has a version older than the latest applied migration
+    #[arg(long)]
+    fail_on_out_of_order: bool,
+
+    /// Fail if a migration recorded in ScyllaDB is missing from the migrations directory
+    #[arg(long)]
+    fail_on_missing: bool,
+
+    /// Acquire an LWT-based distributed lock before applying migrations
+    #[arg(long)]
+    lock: bool,
+
+    /// Lease TTL in seconds for the distributed migration lock (refreshed automatically while running)
+    #[arg(long, default_value_t = 300)]
+    lock_ttl: i32,
+
+    /// Maximum seconds to wait with backoff if another instance holds the lock (0 = fail immediately)
+    #[arg(long, default_value_t = 0)]
+    lock_wait: u64,
+
+    /// Validate migrations and print planned actions without modifying the database
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Parser)]
+struct StatusArgs {
+    #[command(flatten)]
+    conn: ConnectionArgs,
+
+    #[command(flatten)]
+    tracking: TrackingArgs,
+
+    /// Output status as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ValidateArgs {
+    #[command(flatten)]
+    conn: OptionalConnectionArgs,
+
+    #[command(flatten)]
+    tracking: TrackingArgs,
+
+    /// Fail if a pending migration predates the latest applied version (online mode)
+    #[arg(long)]
+    fail_on_out_of_order: bool,
+
+    /// Fail if an applied migration in ScyllaDB is missing from disk (online mode)
+    #[arg(long)]
+    fail_on_missing: bool,
+}
+
+#[derive(Debug, Parser)]
+#[command(group(
+    ArgGroup::new("resolve_action")
+        .required(true)
+        .multiple(false)
+        .args(["mark_applied", "delete"])
+))]
+struct ResolveArgs {
+    #[command(flatten)]
+    conn: ConnectionArgs,
+
+    #[command(flatten)]
+    tracking: TrackingArgs,
+
+    /// Migration version to resolve
+    #[arg(long)]
+    version: i64,
+
+    /// Mark the migration as cleanly applied (dirty = false) using the current source file checksum
+    #[arg(long)]
+    mark_applied: bool,
+
+    /// Delete the migration record from the tracking table so it can be re-executed
+    #[arg(long)]
+    delete: bool,
+}
+
+#[derive(Debug, Parser)]
+struct BaselineArgs {
+    #[command(flatten)]
+    conn: ConnectionArgs,
+
+    #[command(flatten)]
+    tracking: TrackingArgs,
+
+    /// Record all unapplied migrations with version <= VERSION as applied without executing them
+    #[arg(long)]
+    version: i64,
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -129,22 +327,31 @@ fn main() -> Result<()> {
         .without_time()
         .init();
 
-    let args = Args::parse();
+    let cli = Cli::parse();
 
-    match args {
-        Args::Add { name, path } => {
+    match cli {
+        Cli::Add { name, path } => {
             let filepath = create_migration(&path, &name)?;
             println!("Created migration: {}", filepath.display());
             Ok(())
         }
-        Args::Run(run_args) => {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("Failed to initialize Tokio runtime")?;
-            rt.block_on(run_migrations(*run_args))
-        }
+        Cli::Run(args) => run_async(run_migrations(*args)),
+        Cli::Status(args) => run_async(run_status(*args)),
+        Cli::Validate(args) => run_async(run_validate(*args)),
+        Cli::Resolve(args) => run_async(run_resolve(*args)),
+        Cli::Baseline(args) => run_async(run_baseline(*args)),
     }
+}
+
+fn run_async<F>(fut: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Failed to initialize Tokio runtime")?;
+    rt.block_on(fut)
 }
 
 fn validate_migration_name(name: &str) -> Result<()> {
@@ -252,7 +459,6 @@ fn parse_contact_points(raw_entries: &[String]) -> Result<(Vec<String>, bool)> {
 }
 
 fn normalize_host_port(host: &str) -> Result<String> {
-    // Bracketed IPv6: [::1] or [::1]:9042
     if let Some(rest) = host.strip_prefix('[') {
         let (addr, after) = rest
             .split_once(']')
@@ -297,6 +503,18 @@ fn parse_datacenters(specs: &[String]) -> Result<Vec<(String, u32)>> {
         dcs.push((dc.to_string(), rf));
     }
     Ok(dcs)
+}
+
+fn build_replication(tracking: &TrackingArgs) -> Result<ReplicationStrategy> {
+    if tracking.datacenters.is_empty() {
+        Ok(ReplicationStrategy::NetworkTopologyUniform {
+            replication_factor: tracking.replication_factor,
+        })
+    } else {
+        Ok(ReplicationStrategy::NetworkTopology(parse_datacenters(
+            &tracking.datacenters,
+        )?))
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -382,24 +600,33 @@ fn build_tls_config(
     Ok(Arc::new(config))
 }
 
-async fn run_migrations(args: RunArgs) -> Result<()> {
-    let (nodes, tls_implied) = parse_contact_points(&args.uris)?;
+async fn connect_session(conn: &ConnectionArgs) -> Result<Session> {
+    let (nodes, tls_implied) = parse_contact_points(&conn.uris)?;
 
-    let mut builder = SessionBuilder::new().known_nodes(&nodes);
+    let profile = ExecutionProfile::builder()
+        .request_timeout(Some(Duration::from_secs(conn.request_timeout)))
+        .build()
+        .into_handle();
 
-    if let (Some(username), Some(pass)) = (args.user, args.password) {
+    let mut builder = SessionBuilder::new()
+        .known_nodes(&nodes)
+        .connection_timeout(Duration::from_secs(conn.connect_timeout))
+        .schema_agreement_timeout(Duration::from_secs(conn.schema_agreement_timeout))
+        .default_execution_profile_handle(profile);
+
+    if let (Some(username), Some(pass)) = (&conn.user, &conn.password) {
         builder = builder.user(username, pass);
     }
 
     #[cfg(feature = "tls")]
     {
         let enable_tls =
-            args.tls || tls_implied || args.ca_cert.is_some() || args.client_cert.is_some();
+            conn.tls || tls_implied || conn.ca_cert.is_some() || conn.client_cert.is_some();
         if enable_tls {
             let tls_cfg = build_tls_config(
-                args.ca_cert.as_deref(),
-                args.client_cert.as_deref(),
-                args.client_key.as_deref(),
+                conn.ca_cert.as_deref(),
+                conn.client_cert.as_deref(),
+                conn.client_key.as_deref(),
             )?;
             builder = builder.tls_context(Some(tls_cfg));
         }
@@ -412,14 +639,6 @@ async fn run_migrations(args: RunArgs) -> Result<()> {
         );
     }
 
-    let replication = if args.datacenters.is_empty() {
-        ReplicationStrategy::NetworkTopologyUniform {
-            replication_factor: args.replication_factor,
-        }
-    } else {
-        ReplicationStrategy::NetworkTopology(parse_datacenters(&args.datacenters)?)
-    };
-
     let session = builder.build().await.with_context(|| {
         format!(
             "Failed to connect to ScyllaDB node(s): {}",
@@ -427,12 +646,26 @@ async fn run_migrations(args: RunArgs) -> Result<()> {
         )
     })?;
 
+    if let Some(ref default_ks) = conn.default_keyspace {
+        session
+            .use_keyspace(default_ks, false)
+            .await
+            .with_context(|| format!("Failed to set default keyspace '{default_ks}'"))?;
+    }
+
+    Ok(session)
+}
+
+async fn run_migrations(args: RunArgs) -> Result<()> {
+    let replication = build_replication(&args.tracking)?;
+    let session = connect_session(&args.conn).await?;
+
     let migrator = Migrator::builder(&session)
-        .migrations_dir(&args.path)
-        .keyspace(args.keyspace)
-        .table(args.table)
+        .migrations_dir(&args.tracking.path)
+        .keyspace(args.tracking.keyspace)
+        .table(args.tracking.table)
         .replication(replication)
-        .create_keyspace(!args.no_create_keyspace)
+        .create_keyspace(!args.tracking.no_create_keyspace)
         .checksum_mismatch(if args.reapply_on_mismatch {
             ChecksumMismatchPolicy::Reapply
         } else {
@@ -446,6 +679,7 @@ async fn run_migrations(args: RunArgs) -> Result<()> {
         .fail_on_missing(args.fail_on_missing)
         .use_lock(args.lock)
         .lock_ttl_seconds(args.lock_ttl)
+        .lock_wait(Duration::from_secs(args.lock_wait))
         .dry_run(args.dry_run)
         .build()?;
 
@@ -475,6 +709,135 @@ async fn run_migrations(args: RunArgs) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+async fn run_status(args: StatusArgs) -> Result<()> {
+    let replication = build_replication(&args.tracking)?;
+    let session = connect_session(&args.conn).await?;
+
+    let migrator = Migrator::builder(&session)
+        .migrations_dir(&args.tracking.path)
+        .keyspace(args.tracking.keyspace)
+        .table(args.tracking.table)
+        .replication(replication)
+        .create_keyspace(false)
+        .build()?;
+
+    let entries = migrator.status().await?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print_status_table(&entries);
+    }
+
+    Ok(())
+}
+
+fn print_status_table(entries: &[MigrationStatusEntry]) {
+    if entries.is_empty() {
+        println!("No migrations found.");
+        return;
+    }
+
+    println!(
+        "{:<16} {:<18} {:<26} {:<10} DESCRIPTION",
+        "VERSION", "STATE", "APPLIED AT", "TIME (ms)"
+    );
+    println!("{}", "-".repeat(88));
+    for entry in entries {
+        let applied_at = entry.applied_at.as_deref().unwrap_or("-");
+        let elapsed = entry
+            .execution_time_ms
+            .map_or_else(|| "-".to_string(), |ms| ms.to_string());
+        println!(
+            "{:<16} {:<18} {:<26} {:<10} {}",
+            entry.version,
+            entry.state.to_string(),
+            applied_at,
+            elapsed,
+            entry.description
+        );
+    }
+}
+
+async fn run_validate(args: ValidateArgs) -> Result<()> {
+    let Some(conn) = args.conn.into_required() else {
+        let migrations = validate_directory(&args.tracking.path).await?;
+        println!(
+            "Offline validation passed: {} migration file(s) valid.",
+            migrations.len()
+        );
+        return Ok(());
+    };
+
+    let replication = build_replication(&args.tracking)?;
+    let session = connect_session(&conn).await?;
+
+    let migrator = Migrator::builder(&session)
+        .migrations_dir(&args.tracking.path)
+        .keyspace(args.tracking.keyspace)
+        .table(args.tracking.table)
+        .replication(replication)
+        .create_keyspace(false)
+        .out_of_order(if args.fail_on_out_of_order {
+            OutOfOrderPolicy::Error
+        } else {
+            OutOfOrderPolicy::Allow
+        })
+        .fail_on_missing(args.fail_on_missing)
+        .build()?;
+
+    let entries = migrator.validate().await?;
+    println!(
+        "Online validation passed: {} migration(s) verified against ScyllaDB.",
+        entries.len()
+    );
+    Ok(())
+}
+
+async fn run_resolve(args: ResolveArgs) -> Result<()> {
+    let replication = build_replication(&args.tracking)?;
+    let session = connect_session(&args.conn).await?;
+
+    let migrator = Migrator::builder(&session)
+        .migrations_dir(&args.tracking.path)
+        .keyspace(args.tracking.keyspace)
+        .table(args.tracking.table)
+        .replication(replication)
+        .create_keyspace(!args.tracking.no_create_keyspace)
+        .build()?;
+
+    if args.mark_applied {
+        migrator.resolve_mark_applied(args.version).await?;
+        println!("Marked migration {} as applied.", args.version);
+    } else if args.delete {
+        migrator.resolve_delete(args.version).await?;
+        println!("Deleted tracking record for migration {}.", args.version);
+    }
+
+    Ok(())
+}
+
+async fn run_baseline(args: BaselineArgs) -> Result<()> {
+    let replication = build_replication(&args.tracking)?;
+    let session = connect_session(&args.conn).await?;
+
+    let migrator = Migrator::builder(&session)
+        .migrations_dir(&args.tracking.path)
+        .keyspace(args.tracking.keyspace)
+        .table(args.tracking.table)
+        .replication(replication)
+        .create_keyspace(!args.tracking.no_create_keyspace)
+        .build()?;
+
+    let baselined = migrator.baseline(args.version).await?;
+    println!(
+        "Baselined {} migration(s) up to version {}.",
+        baselined.len(),
+        args.version
+    );
     Ok(())
 }
 
@@ -565,52 +928,133 @@ mod tests {
             "expected 14-digit YYYYMMDDHHMMSS timestamp, got {version}"
         );
 
-        // Fresh template must be cleanly skipped by the CQL splitter without syntax error.
         let content = fs::read_to_string(&path).unwrap();
         assert!(split_cql_statements(&content).unwrap().is_empty());
 
-        // Attempting to create the exact same file path again must fail rather than overwrite.
         let existing_file = OpenOptions::new().write(true).create_new(true).open(&path);
         assert!(existing_file.is_err());
     }
 
     #[test]
-    fn cli_rejects_partial_auth_flags() {
-        let only_user = Args::try_parse_from([
-            "scylla-migrate",
-            "run",
-            "--uri",
-            "127.0.0.1:9042",
-            "--user",
-            "u",
-        ]);
-        assert!(only_user.is_err());
+    fn cli_parses_subcommands_and_enforces_flag_constraints() {
+        // Partial auth flags must fail.
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "run",
+                "--uri",
+                "127.0.0.1:9042",
+                "--user",
+                "u",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "run",
+                "--uri",
+                "127.0.0.1:9042",
+                "--password",
+                "p",
+            ])
+            .is_err()
+        );
 
-        let only_pass = Args::try_parse_from([
-            "scylla-migrate",
-            "run",
-            "--uri",
-            "127.0.0.1:9042",
-            "--password",
-            "p",
-        ]);
-        assert!(only_pass.is_err());
+        // Full run command with timeouts, lock-wait, and default-keyspace.
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "run",
+                "--uri",
+                "scylla://127.0.0.1:9042",
+                "--user",
+                "u",
+                "--password",
+                "p",
+                "--default-keyspace",
+                "my_app",
+                "--connect-timeout",
+                "10",
+                "--request-timeout",
+                "120",
+                "--schema-agreement-timeout",
+                "90",
+                "--lock",
+                "--lock-wait",
+                "30",
+                "--dry-run",
+                "--dc",
+                "dc1:3",
+            ])
+            .is_ok()
+        );
 
-        let both = Args::try_parse_from([
-            "scylla-migrate",
-            "run",
-            "--uri",
-            "scylla://127.0.0.1:9042",
-            "--user",
-            "u",
-            "--password",
-            "p",
-            "--dry-run",
-            "--lock",
-            "--dc",
-            "dc1:3",
-        ]);
-        assert!(both.is_ok());
+        // Offline validate (no --uri required).
+        assert!(Cli::try_parse_from(["scylla-migrate", "validate", "-p", "./migrations"]).is_ok());
+
+        // Status with --json.
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "status",
+                "--uri",
+                "127.0.0.1:9042",
+                "--json",
+            ])
+            .is_ok()
+        );
+
+        // Resolve requires exactly one of --mark-applied or --delete.
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "resolve",
+                "--uri",
+                "127.0.0.1:9042",
+                "--version",
+                "1",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "resolve",
+                "--uri",
+                "127.0.0.1:9042",
+                "--version",
+                "1",
+                "--mark-applied",
+                "--delete",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "resolve",
+                "--uri",
+                "127.0.0.1:9042",
+                "--version",
+                "1",
+                "--mark-applied",
+            ])
+            .is_ok()
+        );
+
+        // Baseline subcommand.
+        assert!(
+            Cli::try_parse_from([
+                "scylla-migrate",
+                "baseline",
+                "--uri",
+                "127.0.0.1:9042",
+                "--version",
+                "20261231120000",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
