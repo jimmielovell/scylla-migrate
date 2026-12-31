@@ -8,10 +8,11 @@
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla_migrate::{
-    ChecksumMismatchPolicy, MigrateError, Migration, Migrator, OutOfOrderPolicy,
+    ChecksumMismatchPolicy, MigrateError, Migration, MigrationState, Migrator, OutOfOrderPolicy,
     ReplicationStrategy,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 async fn connect_test_session() -> Session {
     let uri = std::env::var("SCYLLA_URI").unwrap_or_else(|_| "127.0.0.1:9042".to_string());
@@ -36,7 +37,7 @@ async fn drop_keyspace(session: &Session, ks: &str) {
 
 #[tokio::test]
 #[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
-async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
+async fn end_to_end_apply_idempotency_status_validate_reapply_and_dry_run() {
     let session = connect_test_session().await;
     let ks = unique_keyspace("e2e");
     let app_ks = unique_keyspace("app");
@@ -86,11 +87,27 @@ async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
     assert!(dry_report.dry_run);
     assert_eq!(dry_report.applied.len(), 3);
 
-    // 2. First real run applies all 3 migrations.
+    // 2. Status before applying shows all migrations pending.
+    let pending_status = Migrator::builder(&session)
+        .migrations(migrations.clone())
+        .keyspace(&ks)
+        .build()
+        .unwrap()
+        .status()
+        .await
+        .unwrap();
+    assert!(
+        pending_status
+            .iter()
+            .all(|e| e.state == MigrationState::Pending)
+    );
+
+    // 3. First real run applies all 3 migrations under LWT lock + heartbeat.
     let report1 = Migrator::builder(&session)
         .migrations(migrations.clone())
         .keyspace(&ks)
         .use_lock(true)
+        .lock_wait(Duration::from_secs(5))
         .build()
         .unwrap()
         .run()
@@ -102,7 +119,24 @@ async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
     );
     assert!(report1.skipped.is_empty());
 
-    // 3. Second run is fully idempotent.
+    // 4. Online validate and status confirm all 3 are applied with timing/statement diagnostics.
+    let applied_status = Migrator::builder(&session)
+        .migrations(migrations.clone())
+        .keyspace(&ks)
+        .build()
+        .unwrap()
+        .validate()
+        .await
+        .unwrap();
+    assert_eq!(applied_status.len(), 3);
+    assert!(
+        applied_status
+            .iter()
+            .all(|e| e.state == MigrationState::Applied && e.applied_at.is_some())
+    );
+    assert_eq!(applied_status[1].applied_statements, Some(2));
+
+    // 5. Second run is fully idempotent.
     let report2 = Migrator::builder(&session)
         .migrations(migrations.clone())
         .keyspace(&ks)
@@ -117,7 +151,7 @@ async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
         vec![20261231120001, 20261231120002, 20261231120003]
     );
 
-    // 4. Modifying an applied migration fails by default with ChecksumMismatch.
+    // 6. Modifying an applied migration fails by default with ChecksumMismatch.
     let mut modified = migrations.clone();
     modified[2] = Migration::new(
         20261231120003,
@@ -140,7 +174,7 @@ async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
         }
     ));
 
-    // 5. With ChecksumMismatchPolicy::Reapply, it re-applies ONCE and then skips on subsequent runs (no infinite loop!).
+    // 7. With ChecksumMismatchPolicy::Reapply, it re-applies ONCE and then skips on subsequent runs.
     let report_reapply = Migrator::builder(&session)
         .migrations(modified.clone())
         .keyspace(&ks)
@@ -164,7 +198,7 @@ async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
     assert!(report_after_reapply.reapplied.is_empty());
     assert_eq!(report_after_reapply.skipped.len(), 3);
 
-    // 6. Out-of-order migration detection.
+    // 8. Out-of-order migration detection.
     let mut out_of_order = modified;
     out_of_order.push(Migration::new(20261231120000, "backdated", "-- backdated"));
     let ooo_err = Migrator::builder(&session)
@@ -190,14 +224,14 @@ async fn end_to_end_apply_idempotency_reapply_and_dry_run() {
 
 #[tokio::test]
 #[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
-async fn failed_migration_marks_dirty_and_blocks_blind_retry() {
+async fn dirty_migration_tracks_failed_statement_count_and_supports_resolve() {
     let session = connect_test_session().await;
     let ks = unique_keyspace("dirty");
 
     let migrations = vec![Migration::new(
         20261231130001,
         "broken_migration",
-        "INVALID CQL SYNTAX HERE;",
+        "SELECT now() FROM system.local; INVALID CQL SYNTAX HERE;",
     )];
 
     let first_err = Migrator::builder(&session)
@@ -217,7 +251,7 @@ async fn failed_migration_marks_dirty_and_blocks_blind_retry() {
     ));
 
     let second_err = Migrator::builder(&session)
-        .migrations(migrations)
+        .migrations(migrations.clone())
         .keyspace(&ks)
         .build()
         .unwrap()
@@ -228,9 +262,88 @@ async fn failed_migration_marks_dirty_and_blocks_blind_retry() {
         second_err,
         MigrateError::DirtyMigration {
             version: 20261231130001,
+            applied_statements: Some(1),
             ..
         }
     ));
 
+    // Resolve via delete clears the dirty record; resolve_mark_applied marks it cleanly applied.
+    let migrator = Migrator::builder(&session)
+        .migrations(migrations)
+        .keyspace(&ks)
+        .build()
+        .unwrap();
+    migrator.resolve_delete(20261231130001).await.unwrap();
+    assert!(migrator.applied_migrations().await.unwrap().is_empty());
+
+    migrator.resolve_mark_applied(20261231130001).await.unwrap();
+    let status = migrator.status().await.unwrap();
+    assert_eq!(status[0].state, MigrationState::Applied);
+
     drop_keyspace(&session, &ks).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+async fn baseline_and_legacy_0_1_schema_detection() {
+    let session = connect_test_session().await;
+    let ks_base = unique_keyspace("base");
+    let ks_legacy = unique_keyspace("legacy");
+
+    // Test baseline.
+    let migrations = vec![
+        Migration::new(1, "v1", "INVALID CQL NEVER EXECUTED;"),
+        Migration::new(2, "v2", "SELECT now() FROM system.local;"),
+    ];
+    let migrator = Migrator::builder(&session)
+        .migrations(migrations)
+        .keyspace(&ks_base)
+        .build()
+        .unwrap();
+    let baselined = migrator.baseline(1).await.unwrap();
+    assert_eq!(baselined, vec![1]);
+    let report = migrator.run().await.unwrap();
+    assert_eq!(report.skipped, vec![1]);
+    assert_eq!(report.applied, vec![2]);
+
+    // Test legacy 0.1.x schema detection (PRIMARY KEY (version, checksum), no dirty column).
+    session
+        .query_unpaged(
+            format!(
+                "CREATE KEYSPACE IF NOT EXISTS {ks_legacy} \
+                 WITH REPLICATION = {{'class': 'NetworkTopologyStrategy', 'replication_factor': 1}}"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    session
+        .query_unpaged(
+            format!(
+                "CREATE TABLE IF NOT EXISTS {ks_legacy}.migrations (\
+                    version bigint, checksum blob, description text, applied_at timestamp, \
+                    PRIMARY KEY (version, checksum)\
+                )"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    session.await_schema_agreement().await.unwrap();
+
+    let legacy_err = Migrator::builder(&session)
+        .migrations(vec![Migration::new(1, "v1", "-- noop")])
+        .keyspace(&ks_legacy)
+        .build()
+        .unwrap()
+        .run()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        legacy_err,
+        MigrateError::LegacySchemaDetected { .. }
+    ));
+
+    drop_keyspace(&session, &ks_base).await;
+    drop_keyspace(&session, &ks_legacy).await;
 }
