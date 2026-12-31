@@ -488,3 +488,42 @@ async fn dirty_migration_blocks_runs_after_its_file_is_removed() {
 
     drop_keyspace(&session, &ks).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+async fn baseline_and_resolve_respect_the_lock() {
+    let session = connect_test_session().await;
+    let ks = unique_keyspace("guard");
+    let build = |wait: Duration| {
+        Migrator::builder(&session)
+            .migrations(vec![Migration::new(1, "v1", "-- noop")])
+            .keyspace(&ks)
+            .use_lock(true)
+            .lock_wait(wait)
+            .build()
+            .unwrap()
+    };
+
+    // An unrepresentably long wait means "wait forever" and must not panic.
+    build(Duration::MAX).run().await.unwrap();
+
+    session
+        .query_unpaged(
+            format!(
+                "INSERT INTO {ks}.migrations_lock (lock_id, owner) VALUES (0, 'other') IF NOT EXISTS"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let migrator = build(Duration::ZERO);
+    for err in [
+        migrator.baseline(1).await.unwrap_err(),
+        migrator.resolve_mark_applied(1).await.unwrap_err(),
+        migrator.resolve_delete(1).await.unwrap_err(),
+    ] {
+        assert!(matches!(err, MigrateError::LockAcquisitionFailed { .. }));
+    }
+
+    drop_keyspace(&session, &ks).await;
+}

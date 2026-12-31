@@ -58,6 +58,8 @@ impl Migration {
 
     /// Executes all parsed CQL statements sequentially against `session`.
     ///
+    /// `check_lock` runs before every statement so execution stops once the migration lock is lost.
+    ///
     /// On error, returns `(succeeded_count, error)` so callers can record how many
     /// statements completed before failure.
     pub(crate) async fn execute_statements(
@@ -65,9 +67,12 @@ impl Migration {
         session: &Session,
         statements: &[String],
         await_schema_agreement: bool,
+        check_lock: impl Fn() -> Result<()>,
     ) -> std::result::Result<usize, (usize, MigrateError)> {
         let mut completed = 0usize;
         for stmt in statements {
+            check_lock().map_err(|err| (completed, err))?;
+
             if starts_with_use_statement(stmt) {
                 warn!(
                     version = self.version,

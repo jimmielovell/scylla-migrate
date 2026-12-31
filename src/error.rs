@@ -95,6 +95,12 @@ pub enum MigrateError {
     #[error("could not acquire migration lock in {keyspace}.{table}")]
     LockAcquisitionFailed { keyspace: String, table: String },
 
+    /// The distributed migration lock expired or was taken over while migrations were running.
+    #[error(
+        "lost migration lock in {keyspace}.{table} while running; stopped before the next statement"
+    )]
+    LockLost { keyspace: String, table: String },
+
     /// Executing a CQL statement failed.
     #[error("{}", format_query_error(*.version, description.as_deref(), statement, source))]
     QueryFailed {

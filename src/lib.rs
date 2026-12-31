@@ -47,9 +47,13 @@ use crate::cql::{validate_cql_identifier, validate_datacenter_name};
 use futures::future::{Either, select};
 use futures::{TryStreamExt, pin_mut};
 use scylla::client::session::Session;
-use scylla::statement::{Consistency, Statement};
+use scylla::errors::{DbError, ExecutionError, RequestAttemptError};
+use scylla::response::query_result::QueryResult;
+use scylla::statement::{Consistency, SerialConsistency, Statement};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -59,6 +63,7 @@ use tracing::{debug, info, warn};
 const DEFAULT_KEYSPACE: &str = "public";
 const DEFAULT_TABLE: &str = "migrations";
 const DEFAULT_LOCK_TTL_SECONDS: i32 = 300;
+const MAX_LOCK_ERROR_RETRIES: u32 = 5;
 
 /// Replication strategy used when creating the migration tracking keyspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,7 +355,8 @@ impl<'a> MigratorBuilder<'a> {
 
     /// Sets the consistency level for reading and writing the migration tracking table.
     ///
-    /// Defaults to `Consistency::Quorum` for `SimpleStrategy` and `Consistency::LocalQuorum` otherwise.
+    /// Defaults to `Consistency::Quorum` for `SimpleStrategy` or when [`Self::use_lock`] is enabled (so a
+    /// new lock holder sees state written from any datacenter), and `Consistency::LocalQuorum` otherwise.
     #[must_use]
     pub fn consistency(mut self, consistency: Consistency) -> Self {
         self.consistency = Some(consistency);
@@ -385,7 +391,11 @@ impl<'a> MigratorBuilder<'a> {
         self
     }
 
-    /// Enables or disables an LWT-based distributed lock (`{keyspace}.{table}_lock`) during [`Migrator::run`] (default: `false`).
+    /// Enables or disables an LWT-based distributed lock (`{keyspace}.{table}_lock`) (default: `false`).
+    ///
+    /// Held during [`Migrator::run`], [`Migrator::baseline`], [`Migrator::resolve_mark_applied`], and
+    /// [`Migrator::resolve_delete`]. The lock uses `SERIAL` consistency, so it is exclusive across all
+    /// datacenters and needs a quorum of all tracking keyspace replicas.
     ///
     /// Requires LWT support on the tracking keyspace (supported on vnodes and ScyllaDB 2025.4+ tablets).
     #[must_use]
@@ -397,6 +407,8 @@ impl<'a> MigratorBuilder<'a> {
     /// Sets the lease TTL (in seconds) for the LWT distributed lock (default: `300`).
     ///
     /// While migrations execute, a background heartbeat refreshes the TTL every `ttl / 3` seconds.
+    /// If the lease is lost anyway, no further statement is started and the run fails with
+    /// [`MigrateError::LockLost`].
     #[must_use]
     pub fn lock_ttl_seconds(mut self, seconds: i32) -> Self {
         self.lock_ttl_seconds = seconds;
@@ -404,7 +416,7 @@ impl<'a> MigratorBuilder<'a> {
     }
 
     /// Sets how long to retry with jittered exponential backoff when another instance holds the
-    /// distributed lock (default: `Duration::ZERO`, i.e., fail immediately).
+    /// distributed lock (default: `Duration::ZERO`, i.e., fail immediately). `Duration::MAX` waits forever.
     #[must_use]
     pub fn lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
@@ -464,6 +476,7 @@ impl<'a> MigratorBuilder<'a> {
         self.replication.validate()?;
 
         let consistency = self.consistency.unwrap_or(match self.replication {
+            _ if self.use_lock => Consistency::Quorum,
             ReplicationStrategy::SimpleStrategy { .. } => Consistency::Quorum,
             ReplicationStrategy::NetworkTopologyUniform { .. }
             | ReplicationStrategy::NetworkTopology(_) => Consistency::LocalQuorum,
@@ -487,6 +500,24 @@ impl<'a> MigratorBuilder<'a> {
             lock_wait: self.lock_wait,
             dry_run: self.dry_run,
         })
+    }
+}
+
+/// Whether the distributed lock held by the current operation has been lost.
+///
+/// Never set when locking is disabled.
+#[derive(Debug, Default)]
+struct LockLease {
+    lost: AtomicBool,
+}
+
+impl LockLease {
+    fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
@@ -757,8 +788,7 @@ impl<'a> Migrator<'a> {
             "INSERT INTO {} (lock_id, owner, acquired_at) VALUES (0, ?, ?) IF NOT EXISTS USING TTL ?",
             self.qualified_lock_table()
         );
-        let mut stmt = Statement::new(cql.clone());
-        stmt.set_consistency(self.consistency);
+        let stmt = self.lock_statement(cql.clone());
         let result = self
             .session
             .query_unpaged(
@@ -772,7 +802,19 @@ impl<'a> Migrator<'a> {
                 statement: cql,
                 source: Box::new(err),
             })?;
+        self.lwt_applied(result)
+    }
 
+    /// Builds a lock statement with cluster-wide `SERIAL` consistency. The driver's default is
+    /// `LOCAL_SERIAL`, which would let each datacenter acquire the lock independently.
+    fn lock_statement(&self, cql: String) -> Statement {
+        let mut stmt = Statement::new(cql);
+        stmt.set_consistency(self.consistency);
+        stmt.set_serial_consistency(Some(SerialConsistency::Serial));
+        stmt
+    }
+
+    fn lwt_applied(&self, result: QueryResult) -> Result<bool> {
         let rows_result =
             result
                 .into_rows_result()
@@ -796,26 +838,60 @@ impl<'a> Migrator<'a> {
         ))
     }
 
-    async fn acquire_lock(&self, owner: &str) -> Result<()> {
+    /// Acquires the lock and returns when its lease expires unless refreshed.
+    ///
+    /// Transient errors are retried regardless of `lock_wait`. On tablets, the first LWT on a table
+    /// makes ScyllaDB create its Paxos state table, which can time out during other schema changes.
+    async fn acquire_lock(&self, owner: &str) -> Result<Instant> {
         self.ensure_lock_table().await?;
-        let deadline = Instant::now() + self.lock_wait;
+        // `None` means the wait is too long to represent, i.e. effectively unbounded.
+        let deadline = Instant::now().checked_add(self.lock_wait);
         let mut attempt: u32 = 0;
+        let mut errors: u32 = 0;
 
         loop {
-            if self.try_acquire_lock_once(owner).await? {
-                debug!(owner, table = %self.qualified_lock_table(), "Acquired migration lock");
-                return Ok(());
+            let started = Instant::now();
+            let result = match self.try_acquire_lock_once(owner).await {
+                // An earlier attempt that reported an error may still have taken the lock.
+                Ok(false) if errors > 0 => self.refresh_lock(owner).await,
+                result => result,
+            };
+            match result {
+                Ok(true) => {
+                    debug!(owner, table = %self.qualified_lock_table(), "Acquired migration lock");
+                    return Ok(started + self.lock_ttl());
+                }
+                Ok(false) => {}
+                Err(err) if is_transient(&err) => {
+                    errors += 1;
+                    if errors > MAX_LOCK_ERROR_RETRIES {
+                        // Do not leave behind a lock that a failed attempt may have taken.
+                        self.release_lock(owner).await;
+                        return Err(err);
+                    }
+                    warn!(
+                        owner,
+                        table = %self.qualified_lock_table(),
+                        error = %err,
+                        "Failed to acquire migration lock; retrying"
+                    );
+                    tokio::time::sleep(lock_backoff_delay(errors - 1, Duration::MAX)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
 
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if remaining.is_zero() {
                 return Err(MigrateError::LockAcquisitionFailed {
                     keyspace: self.keyspace.clone(),
                     table: format!("{}_lock", self.table),
                 });
             }
 
-            let delay = lock_backoff_delay(attempt, deadline - now);
+            let delay = lock_backoff_delay(attempt, remaining);
             attempt = attempt.saturating_add(1);
             debug!(
                 owner,
@@ -828,33 +904,115 @@ impl<'a> Migrator<'a> {
         }
     }
 
-    async fn refresh_lock(&self, owner: &str) {
+    fn lock_ttl(&self) -> Duration {
+        Duration::from_secs(u64::try_from(self.lock_ttl_seconds).unwrap_or(0))
+    }
+
+    /// Extends the lease, returning `false` if `owner` no longer holds the lock.
+    async fn refresh_lock(&self, owner: &str) -> Result<bool> {
+        // TTLs apply per column, so `owner` must be rewritten too or it expires on its original
+        // schedule and the `IF owner = ?` condition stops matching.
         let cql = format!(
-            "UPDATE {} USING TTL ? SET acquired_at = ? WHERE lock_id = 0 IF owner = ?",
+            "UPDATE {} USING TTL ? SET owner = ?, acquired_at = ? WHERE lock_id = 0 IF owner = ?",
             self.qualified_lock_table()
         );
-        let mut stmt = Statement::new(cql);
-        stmt.set_consistency(self.consistency);
-        match self
+        let stmt = self.lock_statement(cql.clone());
+        let result = self
             .session
             .query_unpaged(
                 stmt,
-                (self.lock_ttl_seconds, OffsetDateTime::now_utc(), owner),
+                (
+                    self.lock_ttl_seconds,
+                    owner,
+                    OffsetDateTime::now_utc(),
+                    owner,
+                ),
             )
             .await
-        {
-            Ok(_) => {
-                debug!(owner, table = %self.qualified_lock_table(), "Refreshed migration lock TTL");
-            }
-            Err(err) => {
-                warn!(
-                    owner,
-                    table = %self.qualified_lock_table(),
-                    error = %err,
-                    "Failed to refresh migration lock TTL"
-                );
+            .map_err(|err| MigrateError::QueryFailed {
+                version: None,
+                description: None,
+                statement: cql,
+                source: Box::new(err),
+            })?;
+        self.lwt_applied(result)
+    }
+
+    /// Refreshes the lock every `ttl / 3` until dropped, retrying failed refreshes while the lease
+    /// is still valid. Marks `lease` lost and stops refreshing once the lock can no longer be
+    /// assumed held. Never returns.
+    async fn keep_lock_alive(&self, owner: &str, mut expires_at: Instant, lease: &LockLease) {
+        let ttl = self.lock_ttl();
+        loop {
+            tokio::time::sleep(ttl / 3).await;
+            let started = Instant::now();
+            match tokio::time::timeout_at(expires_at.into(), self.refresh_lock(owner)).await {
+                Ok(Ok(true)) => {
+                    expires_at = started + ttl;
+                    debug!(owner, table = %self.qualified_lock_table(), "Refreshed migration lock TTL");
+                }
+                Ok(Err(err)) if Instant::now() < expires_at => {
+                    warn!(
+                        owner,
+                        table = %self.qualified_lock_table(),
+                        error = %err,
+                        "Failed to refresh migration lock TTL; retrying"
+                    );
+                }
+                Ok(Ok(false) | Err(_)) | Err(_) => break,
             }
         }
+
+        warn!(
+            owner,
+            table = %self.qualified_lock_table(),
+            "Lost migration lock; stopping before the next statement"
+        );
+        lease.mark_lost();
+        std::future::pending::<()>().await;
+    }
+
+    fn check_lock(&self, lease: &LockLease) -> Result<()> {
+        if lease.is_lost() {
+            return Err(MigrateError::LockLost {
+                keyspace: self.keyspace.clone(),
+                table: format!("{}_lock", self.table),
+            });
+        }
+        Ok(())
+    }
+
+    /// Runs `operation` while holding the distributed lock, or directly if locking is disabled.
+    ///
+    /// `operation` should call [`Self::check_lock`] with the same `lease` before each write.
+    async fn with_lock<T>(
+        &self,
+        lease: &LockLease,
+        operation: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if !self.use_lock {
+            return operation.await;
+        }
+
+        let owner = format!(
+            "pid-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let expires_at = self.acquire_lock(&owner).await?;
+
+        let result = {
+            let heartbeat = self.keep_lock_alive(&owner, expires_at, lease);
+            pin_mut!(operation);
+            pin_mut!(heartbeat);
+            match select(operation, heartbeat).await {
+                Either::Left((result, _)) => result,
+                Either::Right(((), _)) => unreachable!("lock heartbeat never returns"),
+            }
+        };
+
+        self.release_lock(&owner).await;
+        result
     }
 
     async fn release_lock(&self, owner: &str) {
@@ -862,8 +1020,7 @@ impl<'a> Migrator<'a> {
             "DELETE FROM {} WHERE lock_id = 0 IF owner = ?",
             self.qualified_lock_table()
         );
-        let mut stmt = Statement::new(cql);
-        stmt.set_consistency(self.consistency);
+        let stmt = self.lock_statement(cql);
         if let Err(err) = self.session.query_unpaged(stmt, (owner,)).await {
             warn!(
                 owner,
@@ -1216,8 +1373,12 @@ impl<'a> Migrator<'a> {
             .ok_or(MigrateError::MigrationNotFound { version })?;
 
         let count = i32::try_from(migration.statements()?.len()).unwrap_or(i32::MAX);
-        self.record_migration_state(migration, false, Some(0), Some(count))
-            .await?;
+        let lease = LockLease::default();
+        self.with_lock(
+            &lease,
+            self.record_migration_state(migration, false, Some(0), Some(count)),
+        )
+        .await?;
         info!(
             version = migration.version,
             description = %migration.description,
@@ -1241,15 +1402,19 @@ impl<'a> Migrator<'a> {
         let cql = format!("DELETE FROM {} WHERE version = ?", self.qualified_table());
         let mut stmt = Statement::new(cql.clone());
         stmt.set_consistency(self.consistency);
-        self.session
-            .query_unpaged(stmt, (version,))
-            .await
-            .map_err(|err| MigrateError::QueryFailed {
-                version: Some(version),
-                description: None,
-                statement: cql,
-                source: Box::new(err),
-            })?;
+        let lease = LockLease::default();
+        self.with_lock(&lease, async {
+            self.session
+                .query_unpaged(stmt, (version,))
+                .await
+                .map_err(|err| MigrateError::QueryFailed {
+                    version: Some(version),
+                    description: None,
+                    statement: cql,
+                    source: Box::new(err),
+                })
+        })
+        .await?;
         info!(version, "Deleted migration tracking record");
         Ok(())
     }
@@ -1266,6 +1431,12 @@ impl<'a> Migrator<'a> {
         self.ensure_keyspace().await?;
         self.ensure_migration_table().await?;
 
+        let lease = LockLease::default();
+        self.with_lock(&lease, self.baseline_inner(target_version, &lease))
+            .await
+    }
+
+    async fn baseline_inner(&self, target_version: i64, lease: &LockLease) -> Result<Vec<i64>> {
         let migrations = self.load_migrations().await?;
         let applied = self.applied_migrations().await?;
         let mut baselined = Vec::new();
@@ -1274,6 +1445,7 @@ impl<'a> Migrator<'a> {
             if migration.version > target_version || applied.contains_key(&migration.version) {
                 continue;
             }
+            self.check_lock(lease)?;
             self.record_migration_state(&migration, false, Some(0), Some(0))
                 .await?;
             info!(
@@ -1299,54 +1471,17 @@ impl<'a> Migrator<'a> {
     /// Returns a [`MigrateError`] if loading, validation, locking, schema setup, or query
     /// execution fails.
     pub async fn run(&self) -> Result<MigrationReport> {
+        let lease = LockLease::default();
         if self.dry_run {
-            return self.run_inner().await;
+            return self.run_inner(&lease).await;
         }
 
         self.ensure_keyspace().await?;
         self.ensure_migration_table().await?;
-
-        let lock_owner = if self.use_lock {
-            let owner = format!(
-                "pid-{}-{}",
-                std::process::id(),
-                OffsetDateTime::now_utc().unix_timestamp_nanos()
-            );
-            self.acquire_lock(&owner).await?;
-            Some(owner)
-        } else {
-            None
-        };
-
-        let result = if let Some(ref owner) = lock_owner {
-            let refresh_secs = u64::try_from((self.lock_ttl_seconds / 3).max(1)).unwrap_or(1);
-            let run_fut = self.run_inner();
-            let heartbeat_fut = async {
-                let mut interval = tokio::time::interval(Duration::from_secs(refresh_secs));
-                interval.tick().await; // skip immediate tick
-                loop {
-                    interval.tick().await;
-                    self.refresh_lock(owner).await;
-                }
-            };
-            pin_mut!(run_fut);
-            pin_mut!(heartbeat_fut);
-            match select(run_fut, heartbeat_fut).await {
-                Either::Left((res, _)) => res,
-                Either::Right(((), _)) => unreachable!("heartbeat loop never terminates"),
-            }
-        } else {
-            self.run_inner().await
-        };
-
-        if let Some(owner) = lock_owner {
-            self.release_lock(&owner).await;
-        }
-
-        result
+        self.with_lock(&lease, self.run_inner(&lease)).await
     }
 
-    async fn run_inner(&self) -> Result<MigrationReport> {
+    async fn run_inner(&self, lease: &LockLease) -> Result<MigrationReport> {
         let migrations = self.load_migrations().await?;
         let applied_migrations = self.applied_migrations().await?;
         let plan = self.plan_migrations(migrations, &applied_migrations)?;
@@ -1396,6 +1531,7 @@ impl<'a> Migrator<'a> {
                 );
             }
 
+            self.check_lock(lease)?;
             let started = Instant::now();
 
             // Mark dirty before running non-transactional CQL statements.
@@ -1403,7 +1539,12 @@ impl<'a> Migrator<'a> {
                 .await?;
 
             match migration
-                .execute_statements(self.session, &statements, self.await_schema_agreement)
+                .execute_statements(
+                    self.session,
+                    &statements,
+                    self.await_schema_agreement,
+                    || self.check_lock(lease),
+                )
                 .await
             {
                 Ok(count) => {
@@ -1463,6 +1604,25 @@ impl<'a> Migrator<'a> {
 
 fn format_applied_at(ts: Option<OffsetDateTime>) -> Option<String> {
     ts.and_then(|dt| dt.format(&Rfc3339).ok())
+}
+
+/// Whether a failed lock query may succeed if retried.
+fn is_transient(err: &MigrateError) -> bool {
+    let MigrateError::QueryFailed { source, .. } = err else {
+        return false;
+    };
+    matches!(
+        **source,
+        ExecutionError::RequestTimeout(_)
+            | ExecutionError::LastAttemptError(RequestAttemptError::DbError(
+                DbError::WriteTimeout { .. }
+                    | DbError::ReadTimeout { .. }
+                    | DbError::Unavailable { .. }
+                    | DbError::Overloaded
+                    | DbError::ServerError,
+                _,
+            ))
+    )
 }
 
 fn lock_backoff_delay(attempt: u32, remaining: Duration) -> Duration {
@@ -1772,6 +1932,27 @@ mod tests {
         assert!(d >= Duration::from_secs(5) && d <= Duration::from_millis(5_150));
     }
 
+    #[test]
+    fn only_transient_lock_errors_are_retried() {
+        let failed = |source| MigrateError::QueryFailed {
+            version: None,
+            description: None,
+            statement: String::new(),
+            source: Box::new(source),
+        };
+        let db = |err| {
+            failed(ExecutionError::LastAttemptError(
+                RequestAttemptError::DbError(err, String::new()),
+            ))
+        };
+        assert!(is_transient(&db(DbError::ServerError)));
+        assert!(is_transient(&failed(ExecutionError::RequestTimeout(
+            Duration::from_secs(1)
+        ))));
+        assert!(!is_transient(&db(DbError::Invalid)));
+        assert!(!is_transient(&db(DbError::Unauthorized)));
+    }
+
     #[tokio::test]
     async fn load_migrations_sorts_and_rejects_duplicates() {
         let dir = TempDir::new("sort_and_dup");
@@ -1853,6 +2034,98 @@ mod tests {
         let missing = std::env::temp_dir().join("scylla_migrate_definitely_missing_dir_9999");
         let err = load_migrations_from_dir(&missing).await.unwrap_err();
         assert!(matches!(err, MigrateError::Io { .. }));
+    }
+
+    async fn connect_live_session() -> Session {
+        let uri = std::env::var("SCYLLA_URI").unwrap_or_else(|_| "127.0.0.1:9042".to_string());
+        scylla::client::session_builder::SessionBuilder::new()
+            .known_node(&uri)
+            .build()
+            .await
+            .expect("failed to connect to ScyllaDB (set SCYLLA_URI)")
+    }
+
+    fn locking_migrator<'a>(session: &'a Session, keyspace: &str) -> Migrator<'a> {
+        Migrator::builder(session)
+            .migrations(vec![Migration::new(1, "v1", "-- noop")])
+            .keyspace(keyspace)
+            .use_lock(true)
+            .lock_ttl_seconds(3)
+            .build()
+            .expect("valid configuration")
+    }
+
+    async fn drop_live_keyspace(session: &Session, keyspace: &str) {
+        let _ = session
+            .query_unpaged(format!("DROP KEYSPACE IF EXISTS {keyspace}"), &[])
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+    async fn heartbeat_holds_lock_beyond_its_ttl() {
+        let session = connect_live_session().await;
+        let ks = format!("sm_lock_hold_{}", std::process::id());
+        let holder = locking_migrator(&session, &ks);
+        holder.ensure_keyspace().await.unwrap();
+        assert_eq!(holder.consistency, Consistency::Quorum);
+        assert_eq!(
+            holder
+                .lock_statement(String::new())
+                .get_serial_consistency(),
+            Some(SerialConsistency::Serial)
+        );
+
+        // Longer than two TTLs: an un-refreshed `owner` column would have expired by then.
+        let lease = LockLease::default();
+        holder
+            .with_lock(&lease, async {
+                for _ in 0..16 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let err = holder.acquire_lock("contender").await.unwrap_err();
+                    assert!(matches!(err, MigrateError::LockAcquisitionFailed { .. }));
+                }
+                holder.check_lock(&lease)
+            })
+            .await
+            .unwrap();
+
+        // Released immediately afterwards rather than lingering until the TTL.
+        holder.acquire_lock("contender").await.unwrap();
+        drop_live_keyspace(&session, &ks).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+    async fn losing_the_lock_stops_the_run() {
+        let session = connect_live_session().await;
+        let ks = format!("sm_lock_lost_{}", std::process::id());
+        let migrator = locking_migrator(&session, &ks);
+        migrator.ensure_keyspace().await.unwrap();
+        migrator.ensure_migration_table().await.unwrap();
+
+        // The heartbeat notices that the lock row is gone.
+        let lease = LockLease::default();
+        let result = migrator
+            .with_lock(&lease, async {
+                session
+                    .query_unpaged(
+                        format!("DELETE FROM {ks}.migrations_lock WHERE lock_id = 0 IF EXISTS"),
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                migrator.check_lock(&lease)
+            })
+            .await;
+        assert!(matches!(result, Err(MigrateError::LockLost { .. })));
+
+        // A run whose lease is lost does not start any migration.
+        let err = migrator.run_inner(&lease).await.unwrap_err();
+        assert!(matches!(err, MigrateError::LockLost { .. }));
+        assert!(migrator.applied_migrations().await.unwrap().is_empty());
+        drop_live_keyspace(&session, &ks).await;
     }
 
     proptest! {
