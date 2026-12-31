@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "macros"]
+resolver = "3"
+
 [package]
 name = "scylla-migrate"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.94"
 description = "A migration tool and library for ScyllaDB"
@@ -22,8 +26,9 @@ default = ["cli", "tls"]
 cli = [
     "dep:anyhow",
     "dep:clap",
+    "dep:serde_json",
     "dep:tracing-subscriber",
-    "time/formatting",
+    "serde",
     "time/macros",
     "tokio/rt-multi-thread",
 ]
@@ -33,6 +38,8 @@ tls = [
     "dep:rustls-native-certs",
     "dep:rustls-pki-types",
 ]
+macros = ["dep:scylla-migrate-macros"]
+serde = ["dep:serde"]
 
 [[bin]]
 name = "scylla-migrate"
@@ -51,12 +58,16 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-native-certs = { version = "0.8", optional = true }
 rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
 scylla = { version = "1.10.0", features = ["time-03"] }
+scylla-migrate-macros = { version = "0.2.1", path = "macros", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.158", optional = true }
 sha2 = "0.11.3"
 thiserror = "2.0.28"
-time = "0.3.55"
-tokio = { version = "1.55.1", features = ["fs"] }
+time = { version = "0.3.55", features = ["formatting"] }
+tokio = { version = "1.55.1", features = ["fs", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [dev-dependencies]
+proptest = "1.6"
 tokio = { version = "1.55.1", features = ["macros", "rt"] }
