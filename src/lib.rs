@@ -48,7 +48,7 @@ use futures::future::{Either, select};
 use futures::{TryStreamExt, pin_mut};
 use scylla::client::session::Session;
 use scylla::statement::{Consistency, Statement};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -488,6 +488,20 @@ impl<'a> MigratorBuilder<'a> {
             dry_run: self.dry_run,
         })
     }
+}
+
+/// A migration that passed all checks and is ready to execute.
+struct PlannedMigration {
+    migration: Migration,
+    statements: Vec<String>,
+    is_reapply: bool,
+}
+
+/// Outcome of comparing source migrations with the recorded database state.
+struct MigrationPlan {
+    pending: Vec<PlannedMigration>,
+    skipped: Vec<i64>,
+    missing_from_source: Vec<i64>,
 }
 
 /// Main runner for executing ScyllaDB migrations.
@@ -1070,7 +1084,11 @@ impl<'a> Migrator<'a> {
                     entries.push(MigrationStatusEntry {
                         version,
                         description: app.description.clone(),
-                        state: MigrationState::MissingFromSource,
+                        state: if app.dirty {
+                            MigrationState::Dirty
+                        } else {
+                            MigrationState::MissingFromSource
+                        },
                         applied_at: format_applied_at(app.applied_at),
                         execution_time_ms: app.execution_time_ms,
                         applied_statements: app.applied_statements,
@@ -1097,36 +1115,61 @@ impl<'a> Migrator<'a> {
         }
 
         let applied = self.applied_migrations().await?;
-        let source_versions: HashMap<i64, &Migration> =
-            migrations.iter().map(|m| (m.version, m)).collect();
+        self.plan_migrations(migrations, &applied)?;
 
-        for app in applied.values() {
-            if !source_versions.contains_key(&app.version) && self.fail_on_missing {
-                return Err(MigrateError::MissingMigration {
-                    version: app.version,
-                    description: app.description.clone(),
+        self.status().await
+    }
+
+    /// Checks every source migration against the recorded state without modifying anything, so that
+    /// a problem with any migration is reported before the first one executes.
+    fn plan_migrations(
+        &self,
+        migrations: Vec<Migration>,
+        applied_migrations: &BTreeMap<i64, AppliedMigration>,
+    ) -> Result<MigrationPlan> {
+        let source_versions: BTreeSet<i64> = migrations.iter().map(|m| m.version).collect();
+        let mut missing_from_source = Vec::new();
+
+        for applied in applied_migrations.values() {
+            // Checked for all records: a dirty migration still needs resolving if its file is gone.
+            if applied.dirty {
+                return Err(MigrateError::DirtyMigration {
+                    version: applied.version,
+                    description: applied.description.clone(),
+                    applied_statements: applied.applied_statements,
                 });
+            }
+            if !source_versions.contains(&applied.version) {
+                if self.fail_on_missing {
+                    return Err(MigrateError::MissingMigration {
+                        version: applied.version,
+                        description: applied.description.clone(),
+                    });
+                }
+                missing_from_source.push(applied.version);
             }
         }
 
-        let latest_applied = applied.keys().next_back().copied();
+        let latest_applied = applied_migrations.keys().next_back().copied();
+        let mut pending = Vec::new();
+        let mut skipped = Vec::new();
 
-        for migration in &migrations {
-            if let Some(app) = applied.get(&migration.version) {
-                if app.dirty {
-                    return Err(MigrateError::DirtyMigration {
-                        version: migration.version,
-                        description: migration.description.to_string(),
-                        applied_statements: app.applied_statements,
-                    });
+        for migration in migrations {
+            let mut is_reapply = false;
+
+            if let Some(applied) = applied_migrations.get(&migration.version) {
+                if applied.checksum.as_slice() == migration.checksum.as_ref() {
+                    skipped.push(migration.version);
+                    continue;
                 }
-                if app.checksum.as_slice() != migration.checksum.as_ref()
-                    && self.checksum_mismatch == ChecksumMismatchPolicy::Error
-                {
-                    return Err(MigrateError::ChecksumMismatch {
-                        version: migration.version,
-                        description: migration.description.to_string(),
-                    });
+                match self.checksum_mismatch {
+                    ChecksumMismatchPolicy::Error => {
+                        return Err(MigrateError::ChecksumMismatch {
+                            version: migration.version,
+                            description: migration.description.to_string(),
+                        });
+                    }
+                    ChecksumMismatchPolicy::Reapply => is_reapply = true,
                 }
             } else if self.out_of_order == OutOfOrderPolicy::Error
                 && let Some(latest) = latest_applied
@@ -1138,9 +1181,20 @@ impl<'a> Migrator<'a> {
                     latest_applied: latest,
                 });
             }
+
+            let statements = migration.statements()?;
+            pending.push(PlannedMigration {
+                migration,
+                statements,
+                is_reapply,
+            });
         }
 
-        self.status().await
+        Ok(MigrationPlan {
+            pending,
+            skipped,
+            missing_from_source,
+        })
     }
 
     /// Marks `version` as cleanly applied (`dirty = false`) using the current source migration's
@@ -1235,6 +1289,9 @@ impl<'a> Migrator<'a> {
 
     /// Runs all pending migrations and returns a [`MigrationReport`].
     ///
+    /// All migrations are checked before the first one executes, so a dirty record, checksum mismatch,
+    /// or CQL parse error anywhere in the sequence leaves the database unchanged.
+    ///
     /// When [`MigratorBuilder::dry_run`] is enabled, validates migrations and computes the report
     /// without creating tables, executing statements, or recording state.
     ///
@@ -1292,85 +1349,28 @@ impl<'a> Migrator<'a> {
     async fn run_inner(&self) -> Result<MigrationReport> {
         let migrations = self.load_migrations().await?;
         let applied_migrations = self.applied_migrations().await?;
+        let plan = self.plan_migrations(migrations, &applied_migrations)?;
+
+        for version in &plan.missing_from_source {
+            warn!(
+                version,
+                "Applied migration is missing from migration source"
+            );
+        }
 
         let mut report = MigrationReport {
+            skipped: plan.skipped,
+            missing_from_source: plan.missing_from_source,
             dry_run: self.dry_run,
             ..MigrationReport::default()
         };
 
-        // Detect migrations recorded in DB that are no longer present in the source.
-        let source_versions: HashMap<i64, &Migration> =
-            migrations.iter().map(|m| (m.version, m)).collect();
-        for applied in applied_migrations.values() {
-            if !source_versions.contains_key(&applied.version) {
-                warn!(
-                    version = applied.version,
-                    description = %applied.description,
-                    "Applied migration is missing from migration source"
-                );
-                if self.fail_on_missing {
-                    return Err(MigrateError::MissingMigration {
-                        version: applied.version,
-                        description: applied.description.clone(),
-                    });
-                }
-                report.missing_from_source.push(applied.version);
-            }
-        }
-
-        let latest_applied = applied_migrations.keys().next_back().copied();
-
-        for migration in migrations {
-            let mut is_reapply = false;
-
-            if let Some(applied) = applied_migrations.get(&migration.version) {
-                if applied.dirty {
-                    return Err(MigrateError::DirtyMigration {
-                        version: migration.version,
-                        description: migration.description.to_string(),
-                        applied_statements: applied.applied_statements,
-                    });
-                }
-
-                if applied.checksum.as_slice() == migration.checksum.as_ref() {
-                    debug!(
-                        version = migration.version,
-                        description = %migration.description,
-                        "Migration already applied"
-                    );
-                    report.skipped.push(migration.version);
-                    continue;
-                }
-
-                match self.checksum_mismatch {
-                    ChecksumMismatchPolicy::Error => {
-                        return Err(MigrateError::ChecksumMismatch {
-                            version: migration.version,
-                            description: migration.description.to_string(),
-                        });
-                    }
-                    ChecksumMismatchPolicy::Reapply => {
-                        warn!(
-                            version = migration.version,
-                            description = %migration.description,
-                            "Migration checksum changed; re-applying"
-                        );
-                        is_reapply = true;
-                    }
-                }
-            } else if self.out_of_order == OutOfOrderPolicy::Error
-                && let Some(latest) = latest_applied
-                && migration.version < latest
-            {
-                return Err(MigrateError::OutOfOrderMigration {
-                    version: migration.version,
-                    description: migration.description.to_string(),
-                    latest_applied: latest,
-                });
-            }
-
-            // Validate CQL syntax before touching database state.
-            let statements = migration.statements()?;
+        for planned in plan.pending {
+            let PlannedMigration {
+                migration,
+                statements,
+                is_reapply,
+            } = planned;
 
             if self.dry_run {
                 info!(
@@ -1386,6 +1386,14 @@ impl<'a> Migrator<'a> {
                     report.applied.push(migration.version);
                 }
                 continue;
+            }
+
+            if is_reapply {
+                warn!(
+                    version = migration.version,
+                    description = %migration.description,
+                    "Migration checksum changed; re-applying"
+                );
             }
 
             let started = Instant::now();

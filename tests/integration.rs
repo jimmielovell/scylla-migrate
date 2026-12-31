@@ -401,3 +401,90 @@ async fn batch_blocks_execute_as_one_statement() {
 
     drop_keyspace(&session, &ks).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+async fn problems_are_reported_before_anything_executes() {
+    let session = connect_test_session().await;
+    let ks = unique_keyspace("plan");
+    let build = |migrations: Vec<Migration>| {
+        Migrator::builder(&session)
+            .migrations(migrations)
+            .keyspace(&ks)
+            .build()
+            .unwrap()
+    };
+    let recorded = async || {
+        let applied = build(vec![]).applied_migrations().await.unwrap();
+        applied.into_keys().collect::<Vec<_>>()
+    };
+    build(vec![Migration::new(2, "v2", "-- original")])
+        .run()
+        .await
+        .unwrap();
+
+    // Pending v1 must not run when the later v2 has drifted.
+    let err = build(vec![
+        Migration::new(1, "v1", "-- noop"),
+        Migration::new(2, "v2", "-- changed"),
+    ])
+    .run()
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        MigrateError::ChecksumMismatch { version: 2, .. }
+    ));
+    assert_eq!(recorded().await, vec![2]);
+
+    // Nor when a later pending migration does not parse.
+    let err = build(vec![
+        Migration::new(2, "v2", "-- original"),
+        Migration::new(3, "v3", "-- noop"),
+        Migration::new(4, "v4", "SELECT 'unterminated"),
+    ])
+    .run()
+    .await
+    .unwrap_err();
+    assert!(matches!(err, MigrateError::ParseCql { version: 4, .. }));
+    assert_eq!(recorded().await, vec![2]);
+
+    drop_keyspace(&session, &ks).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+async fn dirty_migration_blocks_runs_after_its_file_is_removed() {
+    let session = connect_test_session().await;
+    let ks = unique_keyspace("gone");
+    let build = |migrations: Vec<Migration>| {
+        Migrator::builder(&session)
+            .migrations(migrations)
+            .keyspace(&ks)
+            .build()
+            .unwrap()
+    };
+    build(vec![Migration::new(1, "broken", "INVALID CQL;")])
+        .run()
+        .await
+        .unwrap_err();
+
+    let without_v1 = build(vec![Migration::new(2, "v2", "-- noop")]);
+    for err in [
+        without_v1.run().await.unwrap_err(),
+        without_v1.validate().await.unwrap_err(),
+    ] {
+        assert!(matches!(
+            err,
+            MigrateError::DirtyMigration { version: 1, .. }
+        ));
+    }
+    let status = without_v1.status().await.unwrap();
+    assert_eq!(status[0].state, MigrationState::Dirty);
+    assert_eq!(status[1].state, MigrationState::Pending);
+
+    without_v1.resolve_delete(1).await.unwrap();
+    assert_eq!(without_v1.run().await.unwrap().applied, vec![2]);
+
+    drop_keyspace(&session, &ks).await;
+}
