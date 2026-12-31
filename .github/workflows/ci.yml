@@ -10,7 +10,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy, Unit Tests & Packaging
+    name: Format, Clippy, Tests & Packaging
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,23 +22,51 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (workspace, all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Clippy (library only, no default features)
         run: cargo clippy --no-default-features --lib -- -D warnings
 
-      - name: Unit tests (all features)
-        run: cargo test --all-features --lib --bins
+      - name: Clippy (library + macros)
+        run: cargo clippy --no-default-features --features macros --lib -- -D warnings
+
+      - name: Unit, CLI, and macro tests (all features)
+        run: cargo test --workspace --all-features --lib --bins --test cli --test macro_test
 
       - name: Unit tests (library only, no default features)
         run: cargo test --no-default-features --lib
 
       - name: Doc tests
-        run: cargo test --doc --all-features
+        run: cargo test --workspace --doc --all-features
+
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
 
       - name: Verify crate package contents
-        run: cargo package --list --allow-dirty
+        run: |
+          cargo package -p scylla-migrate-macros --list --allow-dirty
+          cargo package -p scylla-migrate --list --allow-dirty
+
+  msrv:
+    name: MSRV (Rust 1.94)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace compiles on MSRV
+        run: cargo check --workspace --all-targets --all-features
+
+  deny:
+    name: Supply Chain & License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
 
   integration:
     name: ScyllaDB Integration Tests
