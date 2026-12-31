@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Unit Tests & Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Clippy (library only, no default features)
+        run: cargo clippy --no-default-features --lib -- -D warnings
+
+      - name: Unit tests (all features)
+        run: cargo test --all-features --lib --bins
+
+      - name: Unit tests (library only, no default features)
+        run: cargo test --no-default-features --lib
+
+      - name: Doc tests
+        run: cargo test --doc --all-features
+
+      - name: Verify crate package contents
+        run: cargo package --list --allow-dirty
+
+  integration:
+    name: ScyllaDB Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start ScyllaDB container
+        run: ./.scripts/init_scylla.sh
+
+      - name: Run ScyllaDB integration tests
+        env:
+          SCYLLA_URI: 127.0.0.1:9042
+        run: cargo test --test integration -- --ignored
+
+      - name: Stop ScyllaDB container
+        if: always()
+        run: |
+          ids=$(docker ps -q --filter "label=scylla-migrate-dev=true")
+          if [ -n "$ids" ]; then
+            docker rm -f $ids
+          fi
