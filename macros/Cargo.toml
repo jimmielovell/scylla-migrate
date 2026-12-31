@@ -1,0 +1,17 @@
+[package]
+name = "scylla-migrate-macros"
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.94"
+description = "Compile-time migration embedding macro for scylla-migrate"
+license = "MIT"
+repository = "https://github.com/jimmielovell/scylla-migrate"
+keywords = ["scylladb", "scylla", "migrations", "macro"]
+categories = ["database"]
+include = [
+    "src/**",
+    "Cargo.toml",
+]
+
+[lib]
+proc-macro = true
