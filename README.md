@@ -5,7 +5,7 @@ A Rust library and CLI tool for managing ScyllaDB schema migrations. Provides a 
 ## Features
 
 - Timestamped `.cql` migration files (`YYYYMMDDHHMMSS_description.cql`) with duplicate-version detection
-- Lexical CQL statement splitting (handles `--`, `//`, `/* ... */` comments, `'...'` / `''` literals, `"..."` identifiers, and `$$...$$` dollar-quoted strings)
+- Lexical CQL statement splitting (keeps `BEGIN BATCH ... APPLY BATCH` blocks whole and handles `--`, `//`, `/* ... */` comments, `'...'` / `''` literals, `"..."` identifiers, and `$$...$$` dollar-quoted strings)
 - SHA-384 checksum verification (line-ending normalized) with configurable drift policy (`Error` by default)
 - Dirty-state tracking with execution timing (`execution_time_ms`) and `applied_statements` diagnostics, plus safe `resolve` recovery (`--mark-applied` / `--delete`)
 - Automatic detection of incompatible `0.1.x` tracking tables (`MigrateError::LegacySchemaDetected`)
@@ -58,7 +58,7 @@ This creates a file such as `20261231120000_create_users.cql`:
 
 #### Running Migrations
 
-`--uri` accepts raw `host:port` contact points, comma-separated node lists, or `scylla://`, `scyllas://`, and `cql://` URIs. Connection settings can also be supplied via environment variables (`SCYLLA_URI`, `SCYLLA_USER`, `SCYLLA_PASSWORD`, `SCYLLA_KEYSPACE`, `SCYLLA_DEFAULT_KEYSPACE`, `SCYLLA_TLS`, `SCYLLA_CA_CERT`).
+`--uri` accepts raw `host:port` contact points, comma-separated node lists, or `scylla://`, `scyllas://`, and `cql://` URIs. Connection settings can also be supplied via environment variables (`SCYLLA_URI`, `SCYLLA_USER`, `SCYLLA_PASSWORD`, `SCYLLA_KEYSPACE`, `SCYLLA_DEFAULT_KEYSPACE`, `SCYLLA_TLS`, `SCYLLA_CA_CERT`, `SCYLLA_CLIENT_CERT`, `SCYLLA_CLIENT_KEY`). Logs go to stderr, so stdout holds only command output.
 
 ```bash
 # Run migrations against a local node
@@ -150,6 +150,16 @@ let migrations = migrate!("./migrations"); // validated & embedded at compile ti
 let report = Migrator::from_migrations(&session, migrations).run().await?;
 ```
 
+Cargo cannot tell that a file was *added* to the directory, so without a build script a new migration is silently left out until something else recompiles your crate. Add this `build.rs`:
+
+```rust
+fn main() {
+    println!("cargo:rerun-if-changed=migrations");
+}
+```
+
+Compiler caches set as `rustc-wrapper` may still serve a stale build, because they cannot see the new file either. Bypass the cache (e.g. `RUSTC_WRAPPER= cargo build`) for release builds.
+
 ## Migration Files
 
 Migration files are `.cql` files containing one or more CQL statements separated by semicolons. Prefer fully-qualified `keyspace.table` names (or pass `--default-keyspace` to the CLI) rather than `USE <keyspace>;` so the shared driver `Session` is not mutated mid-migration:
@@ -193,9 +203,13 @@ CREATE TABLE IF NOT EXISTS public.migrations (
 ```
 
 - Each migration version is stored as a single row keyed by `version`.
+- Keyspace and table names are folded to lowercase, as ScyllaDB does for unquoted identifiers.
+- Every migration is checked (dirty records, checksums, ordering, CQL lexing) before the first one executes, so these problems never leave a run half-applied. A dirty record blocks further runs even if its file has been removed.
 - Before executing a migration's statements, `dirty` is set to `true`; on failure, `applied_statements` records how many statements succeeded before the error so operators know where execution stopped. Once resolved manually, run `scylla-migrate resolve --version <V> --mark-applied` or `--delete`.
 - If a previously applied migration file is modified, subsequent runs fail with `MigrateError::ChecksumMismatch` unless `--reapply-on-mismatch` / `ChecksumMismatchPolicy::Reapply` is explicitly configured.
-- When `--lock` / `.use_lock(true)` is enabled, a lightweight-transaction lease is acquired in `<keyspace>.<table>_lock` (with optional `--lock-wait` retry backoff and automatic TTL refresh every `ttl / 3` seconds). On tablet-enabled keyspaces, LWTs require ScyllaDB 2025.4+ or `tablets = {'enabled': false}`.
+- When `--lock` / `.use_lock(true)` is enabled, a lightweight-transaction lease is acquired in `<keyspace>.<table>_lock` (with optional `--lock-wait` retry backoff and automatic TTL refresh every `ttl / 3` seconds). `resolve` and `baseline` accept the same flags. If the lease is lost anyway, no further statement is started and the run fails with `MigrateError::LockLost`.
+- The lock is exclusive across all datacenters: it uses `SERIAL` consistency, and tracking reads and writes default to `QUORUM` while locking is enabled. Both need a quorum of all replicas of the tracking keyspace.
+- On tablet-enabled keyspaces, LWTs require ScyllaDB 2025.4+. On older versions, create the tracking keyspace with `--tablets false` / `.tablets(false)`.
 
 ## Upgrading from `0.1.x`
 

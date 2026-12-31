@@ -18,6 +18,20 @@ use std::path::PathBuf;
 /// file is embedded via `include_str!` so Cargo automatically recompiles when an embedded migration
 /// changes.
 ///
+/// # Detecting new migration files
+/// Cargo cannot tell that a file was *added* to the directory, so without a build script a new
+/// migration is silently left out until something else recompiles your crate. Add this `build.rs`
+/// next to your `Cargo.toml`:
+///
+/// ```ignore
+/// fn main() {
+///     println!("cargo:rerun-if-changed=migrations");
+/// }
+/// ```
+///
+/// Compiler caches set as `rustc-wrapper` may still serve a stale build, because they cannot see
+/// the new file either. Bypass the cache (e.g. `RUSTC_WRAPPER= cargo build`) for release builds.
+///
 /// # Examples
 /// ```ignore
 /// use scylla_migrate::{Migrator, migrate};
