@@ -1,14 +1,22 @@
 //! Compile-time migration embedding macro for `scylla-migrate`.
 
+// A proc-macro crate cannot export these, and `scylla-migrate` depends on this crate, so both files
+// are verbatim copies of `src/cql.rs` and `src/filename.rs`. `tests/macro_test.rs` in the main crate
+// fails if they differ.
+#[allow(dead_code)]
+mod cql;
+mod filename;
+
 use proc_macro::{TokenStream, TokenTree};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Embeds all `.cql` migrations from a directory at compile time, returning `Vec<scylla_migrate::Migration>`.
 ///
 /// The path is resolved relative to `CARGO_MANIFEST_DIR` (defaults to `"migrations"` when omitted).
 /// Filenames, duplicate versions, and CQL lexical syntax are validated at compile time, and each
-/// file is embedded via `include_str!` so Cargo automatically recompiles when a migration changes.
+/// file is embedded via `include_str!` so Cargo automatically recompiles when an embedded migration
+/// changes.
 ///
 /// # Examples
 /// ```ignore
@@ -19,10 +27,7 @@ use std::path::{Path, PathBuf};
 /// ```
 #[proc_macro]
 pub fn migrate(input: TokenStream) -> TokenStream {
-    match expand_migrate(input) {
-        Ok(tokens) => tokens,
-        Err(msg) => compile_error(&msg),
-    }
+    expand_migrate(input).unwrap_or_else(|msg| compile_error(&msg))
 }
 
 fn compile_error(message: &str) -> TokenStream {
@@ -54,11 +59,13 @@ fn expand_migrate(input: TokenStream) -> Result<TokenStream, String> {
             )
         })?;
         let path = entry.path();
+
         let meta = fs::metadata(&path)
             .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
         if !meta.is_file() {
             continue;
         }
+
         let is_cql = path
             .extension()
             .and_then(|e| e.to_str())
@@ -71,12 +78,12 @@ fn expand_migrate(input: TokenStream) -> Result<TokenStream, String> {
             .file_name()
             .into_string()
             .map_err(|_| format!("migration filename '{}' is not valid UTF-8", path.display()))?;
-        let (version, description) = parse_filename(&filename)
+        let (version, description) = filename::parse_migration_filename(&filename)
             .map_err(|reason| format!("invalid migration filename '{filename}': {reason}"))?;
 
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-        validate_cql_syntax(&content)
+        cql::split_cql_statements(&content)
             .map_err(|reason| format!("invalid CQL in '{}': {reason}", path.display()))?;
 
         let canonical = fs::canonicalize(&path).unwrap_or(path);
@@ -114,9 +121,11 @@ fn parse_optional_string_arg(input: TokenStream) -> Result<String, String> {
     let Some(first) = trees.next() else {
         return Ok("migrations".to_string());
     };
+
     if trees.next().is_some() {
         return Err("migrate! expects at most one string literal argument".to_string());
     }
+
     match first {
         TokenTree::Literal(lit) => parse_string_literal(&lit.to_string()),
         _ => Err("migrate! expects a string literal directory path".to_string()),
@@ -132,6 +141,7 @@ fn parse_string_literal(raw: &str) -> Result<String, String> {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix(&format!("\"{}", "#".repeat(hashes))))
             .ok_or_else(|| format!("expected a string literal, found {raw}"))?;
+
         return Ok(inner.to_string());
     }
 
@@ -161,120 +171,6 @@ fn parse_string_literal(raw: &str) -> Result<String, String> {
             unescaped.push(ch);
         }
     }
+
     Ok(unescaped)
-}
-
-fn parse_filename(filename: &str) -> Result<(i64, String), String> {
-    let path = Path::new(filename);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "filename is not valid UTF-8".to_string())?;
-    let (version_str, description) = stem
-        .split_once('_')
-        .ok_or_else(|| "expected '<version>_<description>.cql'".to_string())?;
-    if version_str.is_empty() || !version_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("version prefix must contain only ASCII digits".to_string());
-    }
-    let version = version_str
-        .parse::<i64>()
-        .map_err(|e| format!("invalid version number: {e}"))?;
-    if description.is_empty() {
-        return Err("migration description after '_' must not be empty".to_string());
-    }
-    Ok((version, description.to_string()))
-}
-
-fn validate_cql_syntax(input: &str) -> Result<(), String> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        if (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-')
-            || (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/')
-        {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err("unterminated block comment (/* ... */)".to_string());
-            }
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err("unterminated single-quoted string literal".to_string());
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if bytes[i] == b'"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err("unterminated double-quoted identifier".to_string());
-            }
-            continue;
-        }
-        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
-            i += 2;
-            let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'$' && bytes[i + 1] == b'$' {
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err("unterminated dollar-quoted string literal ($$...$$)".to_string());
-            }
-            continue;
-        }
-        i += 1;
-    }
-    Ok(())
 }

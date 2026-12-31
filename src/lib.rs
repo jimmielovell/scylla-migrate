@@ -33,11 +33,13 @@
 
 mod cql;
 mod error;
+mod filename;
 mod migration;
 
 pub use crate::cql::split_cql_statements;
 pub use crate::error::{MigrateError, Result};
-pub use crate::migration::{AppliedMigration, Migration, parse_migration_filename};
+pub use crate::filename::parse_migration_filename;
+pub use crate::migration::{AppliedMigration, Migration};
 #[cfg(feature = "macros")]
 pub use scylla_migrate_macros::migrate;
 

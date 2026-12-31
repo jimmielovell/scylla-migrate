@@ -15,7 +15,7 @@ use std::borrow::Cow;
 /// # Errors
 /// Returns an error message if a block comment, quoted identifier, or string literal
 /// is unterminated.
-pub fn split_cql_statements(input: &str) -> std::result::Result<Vec<String>, String> {
+pub fn split_cql_statements(input: &str) -> Result<Vec<String>, String> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut statements = Vec::new();
