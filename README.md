@@ -1,34 +1,36 @@
 # scylla-migrate
 
-A Rust library and CLI tool for managing ScyllaDB schema migrations. Provides both a programmatic API for Rust applications and a command-line interface for creating and applying CQL migrations.
+A Rust library and CLI tool for managing ScyllaDB schema migrations. Provides a programmatic API, an optional compile-time `migrate!()` embedding macro, and a full-featured CLI for creating, validating, inspecting, applying, baselining, and resolving CQL migrations.
 
 ## Features
 
 - Timestamped `.cql` migration files (`YYYYMMDDHHMMSS_description.cql`) with duplicate-version detection
 - Lexical CQL statement splitting (handles `--`, `//`, `/* ... */` comments, `'...'` / `''` literals, `"..."` identifiers, and `$$...$$` dollar-quoted strings)
 - SHA-384 checksum verification (line-ending normalized) with configurable drift policy (`Error` by default)
-- Dirty-state tracking to surface partially applied non-transactional migrations
-- Configurable metadata keyspace, table, replication strategy (including multi-DC `NetworkTopologyStrategy`), and consistency level
-- Optional LWT-based distributed locking (`--lock` / `.use_lock(true)`)
-- Read-only dry-run mode (`--dry-run` / `.dry_run(true)`)
-- Support for both filesystem directories (following symlinks, including Kubernetes ConfigMaps) and in-memory / embedded migrations
-- CLI TLS / mTLS support via `rustls` and environment variable configuration
+- Dirty-state tracking with execution timing (`execution_time_ms`) and `applied_statements` diagnostics, plus safe `resolve` recovery (`--mark-applied` / `--delete`)
+- Automatic detection of incompatible `0.1.x` tracking tables (`MigrateError::LegacySchemaDetected`)
+- Configurable metadata keyspace, table, replication strategy (including multi-DC `NetworkTopologyStrategy`), consistency level, and connection/request/schema-agreement timeouts
+- Optional LWT-based distributed locking (`--lock`) with jittered retry backoff (`--lock-wait`) and automatic background TTL heartbeats
+- Operational CLI subcommands: `add`, `run`, `status` (table or `--json`), `validate` (offline or online), `resolve`, and `baseline`
+- Both filesystem directories (following symlinks, including Kubernetes ConfigMaps) and compile-time embedded migrations via `migrate!("./migrations")` (`macros` feature)
+- CLI TLS / mTLS support via `rustls` and `SCYLLA_*` environment variables
+- Lean library builds via `default-features = false` (no `clap`, `anyhow`, `serde_json`, or `rustls` required)
 
 ## Installation
 
 ### As a CLI Tool
 
 ```bash
-cargo install scylla-migrate
+cargo install --locked scylla-migrate
 ```
 
 ### As a Library
 
-Add `scylla-migrate` to your `Cargo.toml` (disable default features to omit CLI/TLS dependencies):
+Add `scylla-migrate` to your `Cargo.toml` (disable default features to omit CLI/TLS dependencies, and optionally enable `macros` and/or `serde`):
 
 ```toml
 [dependencies]
-scylla-migrate = { version = "0.2.0", default-features = false }
+scylla-migrate = { version = "0.2.1", default-features = false, features = ["macros"] }
 ```
 
 ## Usage
@@ -56,7 +58,7 @@ This creates a file such as `20261231120000_create_users.cql`:
 
 #### Running Migrations
 
-`--uri` accepts raw `host:port` contact points, comma-separated node lists, or `scylla://`, `scyllas://`, and `cql://` URIs. Credentials and connection settings can also be supplied via environment variables (`SCYLLA_URI`, `SCYLLA_USER`, `SCYLLA_PASSWORD`, `SCYLLA_KEYSPACE`, `SCYLLA_TLS`, `SCYLLA_CA_CERT`).
+`--uri` accepts raw `host:port` contact points, comma-separated node lists, or `scylla://`, `scyllas://`, and `cql://` URIs. Connection settings can also be supplied via environment variables (`SCYLLA_URI`, `SCYLLA_USER`, `SCYLLA_PASSWORD`, `SCYLLA_KEYSPACE`, `SCYLLA_DEFAULT_KEYSPACE`, `SCYLLA_TLS`, `SCYLLA_CA_CERT`).
 
 ```bash
 # Run migrations against a local node
@@ -65,7 +67,7 @@ scylla-migrate run --uri "127.0.0.1:9042"
 # Also supports scylla:// URIs and multiple contact points
 scylla-migrate run --path ./my-migrations --uri "scylla://node1:9042,node2:9042"
 
-# Production example: multi-DC replication, TLS, distributed lock, and env-var credentials
+# Production example: multi-DC replication, TLS, distributed lock with backoff, timeouts, and env-var auth
 export SCYLLA_USER=migrator
 export SCYLLA_PASSWORD=secret
 scylla-migrate run \
@@ -74,10 +76,35 @@ scylla-migrate run \
     --keyspace my_app \
     --dc datacenter1:3 \
     --dc datacenter2:3 \
-    --lock
+    --connect-timeout 15 \
+    --request-timeout 120 \
+    --schema-agreement-timeout 120 \
+    --lock \
+    --lock-wait 60
 
 # Preview pending migrations without modifying the database
 scylla-migrate run --uri "127.0.0.1:9042" --dry-run
+```
+
+#### Inspecting Status, Validating, Resolving, and Baselining
+
+```bash
+# Inspect migration status (human-readable table or JSON for scripts/CI)
+scylla-migrate status --uri "127.0.0.1:9042"
+scylla-migrate status --uri "127.0.0.1:9042" --json
+
+# Offline pre-flight validation in PR CI (no ScyllaDB connection needed)
+scylla-migrate validate --path ./migrations
+
+# Online validation against ScyllaDB (checks dirty rows, checksums, out-of-order, missing)
+scylla-migrate validate --uri "127.0.0.1:9042" --fail-on-out-of-order
+
+# Recover after manually fixing or reverting a dirty migration
+scylla-migrate resolve --uri "127.0.0.1:9042" --version 20261231120001 --mark-applied
+scylla-migrate resolve --uri "127.0.0.1:9042" --version 20261231120001 --delete
+
+# Adopt scylla-migrate on an existing database without re-running historical files
+scylla-migrate baseline --uri "127.0.0.1:9042" --version 20261231120000
 ```
 
 ### Library Usage
@@ -85,6 +112,7 @@ scylla-migrate run --uri "127.0.0.1:9042" --dry-run
 ```rust
 use scylla::client::session_builder::SessionBuilder;
 use scylla_migrate::{Migrator, ReplicationStrategy};
+use std::time::Duration;
 
 async fn migrate_database() -> Result<(), Box<dyn std::error::Error>> {
     let session = SessionBuilder::new()
@@ -100,20 +128,31 @@ async fn migrate_database() -> Result<(), Box<dyn std::error::Error>> {
             ("datacenter1".to_string(), 3),
         ]))
         .use_lock(true)
+        .lock_wait(Duration::from_secs(30))
         .build()?
         .run()
         .await?;
 
     println!("Applied {} migration(s)", report.applied.len());
+    
     Ok(())
 }
 ```
 
-You can also run compile-time or in-memory migrations via `Migrator::from_migrations(&session, vec![Migration::new(...)])` or `Migrator::builder(&session).migrations(...)`.
+#### Compile-Time Embedded Migrations (`macros` feature)
+
+For single-binary deployments where `.cql` files are not shipped alongside the executable:
+
+```rust
+use scylla_migrate::{Migrator, migrate};
+
+let migrations = migrate!("./migrations"); // validated & embedded at compile time
+let report = Migrator::from_migrations(&session, migrations).run().await?;
+```
 
 ## Migration Files
 
-Migration files are `.cql` files containing one or more CQL statements separated by semicolons. Always use fully-qualified `keyspace.table` names rather than `USE <keyspace>;` so the shared driver `Session` is not mutated:
+Migration files are `.cql` files containing one or more CQL statements separated by semicolons. Prefer fully-qualified `keyspace.table` names (or pass `--default-keyspace` to the CLI) rather than `USE <keyspace>;` so the shared driver `Session` is not mutated mid-migration:
 
 ```sql
 -- Migration: create_users
@@ -147,18 +186,20 @@ CREATE TABLE IF NOT EXISTS public.migrations (
     checksum blob,
     description text,
     applied_at timestamp,
-    dirty boolean
+    dirty boolean,
+    execution_time_ms bigint,
+    applied_statements int
 );
 ```
 
 - Each migration version is stored as a single row keyed by `version`.
-- Before executing a migration's statements, `dirty` is set to `true`; once all statements complete, `dirty` is cleared to `false`. If a multi-statement migration fails midway (ScyllaDB DDL is non-transactional), subsequent runs stop with `MigrateError::DirtyMigration` until manually resolved.
+- Before executing a migration's statements, `dirty` is set to `true`; on failure, `applied_statements` records how many statements succeeded before the error so operators know where execution stopped. Once resolved manually, run `scylla-migrate resolve --version <V> --mark-applied` or `--delete`.
 - If a previously applied migration file is modified, subsequent runs fail with `MigrateError::ChecksumMismatch` unless `--reapply-on-mismatch` / `ChecksumMismatchPolicy::Reapply` is explicitly configured.
-- When `--lock` / `.use_lock(true)` is enabled, a lightweight-transaction lease is acquired in `<keyspace>.<table>_lock` before applying migrations. (On tablet-enabled keyspaces, LWTs require ScyllaDB 2025.4+ or `tablets = {'enabled': false}`.)
+- When `--lock` / `.use_lock(true)` is enabled, a lightweight-transaction lease is acquired in `<keyspace>.<table>_lock` (with optional `--lock-wait` retry backoff and automatic TTL refresh every `ttl / 3` seconds). On tablet-enabled keyspaces, LWTs require ScyllaDB 2025.4+ or `tablets = {'enabled': false}`.
 
 ## Upgrading from `0.1.x`
 
-Version `0.2.0` changes the tracking table primary key from `PRIMARY KEY (version, checksum)` to `PRIMARY KEY (version)` and adds the `dirty boolean` column to fix checksum-drift re-execution bugs. If upgrading an existing `0.1.x` database, migrate or recreate the `public.migrations` table before running `0.2.0`.
+Version `0.2.0` changes the tracking table primary key from `PRIMARY KEY (version, checksum)` to `PRIMARY KEY (version)` and adds `dirty`, `execution_time_ms`, and `applied_statements`. If `scylla-migrate` detects an existing `0.1.x` table, it fails fast with `MigrateError::LegacySchemaDetected` rather than surfacing a low-level deserialization error. Migrate or recreate the tracking table before running `0.2.0`.
 
 ## Contributing
 

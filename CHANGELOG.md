@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.1] - 2026-12-31
+
+### Added
+
+- Operational CLI subcommands and matching library methods on `Migrator`:
+  - `status` (human-readable table and `--json` output via the optional `serde` feature)
+  - `validate` (offline directory validation via `validate_directory`, or online DB integrity validation when `--uri` is supplied)
+  - `resolve` (`--mark-applied` and `--delete`) for safe recovery from dirty migrations
+  - `baseline` to record migrations up to a target version without executing their CQL
+- Companion `scylla-migrate-macros` crate providing compile-time validated `migrate!("./migrations")` embedding behind the `macros` Cargo feature.
+- Smarter LWT distributed locking: configurable `--lock-wait` / `.lock_wait(Duration)` retry with jittered exponential backoff and automatic background TTL refresh heartbeats while migrations execute.
+- Richer tracking metadata (`applied_at`, `execution_time_ms`, `applied_statements`) automatically added to existing `0.2.0` tables via `ALTER TABLE`, surfacing how many statements succeeded prior to a dirty failure.
+- Automatic detection of incompatible `0.1.x` tracking tables (`MigrateError::LegacySchemaDetected`) via `system_schema.columns`.
+- CLI connection timeout flags (`--connect-timeout`, `--request-timeout`, `--schema-agreement-timeout`) and `--default-keyspace` (`SCYLLA_DEFAULT_KEYSPACE`).
+- Property tests (`proptest`), black-box CLI tests, compile-time `migrate!` macro tests, `deny.toml`, MSRV (`1.94`) & `cargo-deny` CI jobs, tag-triggered GitHub Release workflow, and tracked `Cargo.lock` for reproducible `cargo install --locked`.
+
 ## [0.2.0] - 2026-12-31
 
 ### Breaking Changes
