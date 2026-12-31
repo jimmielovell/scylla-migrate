@@ -1,23 +1,62 @@
 [package]
 name = "scylla-migrate"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
-description = "A migration tool for ScyllaDB"
+rust-version = "1.94"
+description = "A migration tool and library for ScyllaDB"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/jimmielovell/scylla-migrate"
+keywords = ["scylladb", "scylla", "cassandra", "migrations", "cql"]
+categories = ["database", "command-line-utilities"]
+include = [
+    "src/**",
+    "Cargo.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+]
+
+[features]
+default = ["cli", "tls"]
+cli = [
+    "dep:anyhow",
+    "dep:clap",
+    "dep:tracing-subscriber",
+    "time/formatting",
+    "time/macros",
+    "tokio/rt-multi-thread",
+]
+tls = [
+    "scylla/rustls-023",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
+]
 
 [[bin]]
 name = "scylla-migrate"
 path = "src/bin/main.rs"
+required-features = ["cli"]
 
 [lib]
 name = "scylla_migrate"
 path = "src/lib.rs"
 
 [dependencies]
-anyhow = "1.0.102"
-clap = { version = "4.6.1", features = ["derive"] }
-scylla = { version = "1.7.0", features = ["time-03", "num-bigint-04"]}
-sha2 = "0.11.0"
-time = { version = "0.3.35", features = ["formatting"] }
-tokio = { version = "1.52.3", features = ["fs", "macros", "rt-multi-thread"] }
+anyhow = { version = "1.0.105", optional = true }
+clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
+futures = "0.3.34"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
+scylla = { version = "1.10.0", features = ["time-03"] }
+sha2 = "0.11.3"
+thiserror = "2.0.28"
+time = "0.3.55"
+tokio = { version = "1.55.1", features = ["fs"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.55.1", features = ["macros", "rt"] }
