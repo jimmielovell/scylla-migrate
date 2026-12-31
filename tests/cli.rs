@@ -177,3 +177,30 @@ fn cli_resolve_requires_mutually_exclusive_action() {
         .expect("run resolve");
     assert!(!both.status.success());
 }
+
+#[test]
+fn cli_tls_env_accepts_common_boolean_spellings() {
+    let dir = TempDir::new("tls_env");
+    for (value, ok) in [("1", true), ("yes", true), ("0", true), ("maybe", false)] {
+        let out = bin()
+            .env("SCYLLA_TLS", value)
+            .args(["validate", "--path"])
+            .arg(dir.path())
+            .output()
+            .expect("run validate");
+        assert_eq!(out.status.success(), ok, "SCYLLA_TLS={value}");
+    }
+}
+
+#[test]
+fn cli_logs_to_stderr_so_json_output_stays_parseable() {
+    // Nothing listens on port 1, so the driver logs warnings and the command fails.
+    let out = bin()
+        .args(["status", "--json", "--uri", "127.0.0.1:1"])
+        .args(["--connect-timeout", "1"])
+        .output()
+        .expect("run status");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("WARN"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+}

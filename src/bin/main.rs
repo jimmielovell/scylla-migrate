@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, anyhow, bail};
+use clap::builder::BoolishValueParser;
 use clap::{ArgGroup, Args as ClapArgs, Parser};
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla_migrate::{
-    ChecksumMismatchPolicy, MigrationStatusEntry, Migrator, OutOfOrderPolicy, ReplicationStrategy,
-    validate_directory,
+    ChecksumMismatchPolicy, MigrationStatusEntry, Migrator, MigratorBuilder, OutOfOrderPolicy,
+    ReplicationStrategy, validate_directory,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -84,7 +85,7 @@ struct ConnectionArgs {
 
     /// Enable TLS using system root certificates (or --ca-cert)
     #[cfg(feature = "tls")]
-    #[arg(long, env = "SCYLLA_TLS")]
+    #[arg(long, env = "SCYLLA_TLS", value_parser = BoolishValueParser::new())]
     tls: bool,
 
     /// Path to a PEM-encoded CA certificate bundle for TLS verification (implies --tls)
@@ -141,7 +142,7 @@ struct OptionalConnectionArgs {
 
     /// Enable TLS using system root certificates (or --ca-cert)
     #[cfg(feature = "tls")]
-    #[arg(long, env = "SCYLLA_TLS")]
+    #[arg(long, env = "SCYLLA_TLS", value_parser = BoolishValueParser::new())]
     tls: bool,
 
     /// Path to a PEM-encoded CA certificate bundle for TLS verification (implies --tls)
@@ -210,6 +211,26 @@ struct TrackingArgs {
     /// Do not attempt to create the tracking keyspace (useful in restricted RBAC environments)
     #[arg(long)]
     no_create_keyspace: bool,
+
+    /// Explicitly enable or disable tablets when creating the tracking keyspace
+    /// (use "false" with --lock on ScyllaDB versions before 2025.4)
+    #[arg(long, value_name = "BOOL")]
+    tablets: Option<bool>,
+}
+
+#[derive(Debug, ClapArgs)]
+struct LockArgs {
+    /// Hold an LWT-based distributed lock while modifying migration state
+    #[arg(long)]
+    lock: bool,
+
+    /// Lease TTL in seconds for the distributed migration lock (refreshed automatically while running)
+    #[arg(long, default_value_t = 300)]
+    lock_ttl: i32,
+
+    /// Maximum seconds to wait with backoff if another instance holds the lock (0 = fail immediately)
+    #[arg(long, default_value_t = 0)]
+    lock_wait: u64,
 }
 
 #[derive(Debug, Parser)]
@@ -232,17 +253,8 @@ struct RunArgs {
     #[arg(long)]
     fail_on_missing: bool,
 
-    /// Acquire an LWT-based distributed lock before applying migrations
-    #[arg(long)]
-    lock: bool,
-
-    /// Lease TTL in seconds for the distributed migration lock (refreshed automatically while running)
-    #[arg(long, default_value_t = 300)]
-    lock_ttl: i32,
-
-    /// Maximum seconds to wait with backoff if another instance holds the lock (0 = fail immediately)
-    #[arg(long, default_value_t = 0)]
-    lock_wait: u64,
+    #[command(flatten)]
+    lock: LockArgs,
 
     /// Validate migrations and print planned actions without modifying the database
     #[arg(long)]
@@ -293,6 +305,9 @@ struct ResolveArgs {
     #[command(flatten)]
     tracking: TrackingArgs,
 
+    #[command(flatten)]
+    lock: LockArgs,
+
     /// Migration version to resolve
     #[arg(long)]
     version: i64,
@@ -314,6 +329,9 @@ struct BaselineArgs {
     #[command(flatten)]
     tracking: TrackingArgs,
 
+    #[command(flatten)]
+    lock: LockArgs,
+
     /// Record all unapplied migrations with version <= VERSION as applied without executing them
     #[arg(long)]
     version: i64,
@@ -325,6 +343,8 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .without_time()
+        // Keep stdout for command output such as `status --json`.
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
@@ -656,16 +676,33 @@ async fn connect_session(conn: &ConnectionArgs) -> Result<Session> {
     Ok(session)
 }
 
+/// Configures a [`MigratorBuilder`] for the commands that modify migration state.
+fn writer_builder<'a>(
+    session: &'a Session,
+    tracking: TrackingArgs,
+    lock: &LockArgs,
+    replication: ReplicationStrategy,
+) -> MigratorBuilder<'a> {
+    let builder = Migrator::builder(session)
+        .migrations_dir(tracking.path)
+        .keyspace(tracking.keyspace)
+        .table(tracking.table)
+        .replication(replication)
+        .create_keyspace(!tracking.no_create_keyspace)
+        .use_lock(lock.lock)
+        .lock_ttl_seconds(lock.lock_ttl)
+        .lock_wait(Duration::from_secs(lock.lock_wait));
+    match tracking.tablets {
+        Some(enabled) => builder.tablets(enabled),
+        None => builder,
+    }
+}
+
 async fn run_migrations(args: RunArgs) -> Result<()> {
     let replication = build_replication(&args.tracking)?;
     let session = connect_session(&args.conn).await?;
 
-    let migrator = Migrator::builder(&session)
-        .migrations_dir(&args.tracking.path)
-        .keyspace(args.tracking.keyspace)
-        .table(args.tracking.table)
-        .replication(replication)
-        .create_keyspace(!args.tracking.no_create_keyspace)
+    let migrator = writer_builder(&session, args.tracking, &args.lock, replication)
         .checksum_mismatch(if args.reapply_on_mismatch {
             ChecksumMismatchPolicy::Reapply
         } else {
@@ -677,9 +714,6 @@ async fn run_migrations(args: RunArgs) -> Result<()> {
             OutOfOrderPolicy::Allow
         })
         .fail_on_missing(args.fail_on_missing)
-        .use_lock(args.lock)
-        .lock_ttl_seconds(args.lock_ttl)
-        .lock_wait(Duration::from_secs(args.lock_wait))
         .dry_run(args.dry_run)
         .build()?;
 
@@ -801,13 +835,7 @@ async fn run_resolve(args: ResolveArgs) -> Result<()> {
     let replication = build_replication(&args.tracking)?;
     let session = connect_session(&args.conn).await?;
 
-    let migrator = Migrator::builder(&session)
-        .migrations_dir(&args.tracking.path)
-        .keyspace(args.tracking.keyspace)
-        .table(args.tracking.table)
-        .replication(replication)
-        .create_keyspace(!args.tracking.no_create_keyspace)
-        .build()?;
+    let migrator = writer_builder(&session, args.tracking, &args.lock, replication).build()?;
 
     if args.mark_applied {
         migrator.resolve_mark_applied(args.version).await?;
@@ -824,13 +852,7 @@ async fn run_baseline(args: BaselineArgs) -> Result<()> {
     let replication = build_replication(&args.tracking)?;
     let session = connect_session(&args.conn).await?;
 
-    let migrator = Migrator::builder(&session)
-        .migrations_dir(&args.tracking.path)
-        .keyspace(args.tracking.keyspace)
-        .table(args.tracking.table)
-        .replication(replication)
-        .create_keyspace(!args.tracking.no_create_keyspace)
-        .build()?;
+    let migrator = writer_builder(&session, args.tracking, &args.lock, replication).build()?;
 
     let baselined = migrator.baseline(args.version).await?;
     println!(
