@@ -30,7 +30,7 @@ Add `scylla-migrate` to your `Cargo.toml` (disable default features to omit CLI/
 
 ```toml
 [dependencies]
-scylla-migrate = { version = "0.2.1", default-features = false, features = ["macros"] }
+scylla-migrate = { version = "0.2.2", default-features = false, features = ["macros"] }
 ```
 
 ## Usage

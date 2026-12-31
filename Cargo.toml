@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "scylla-migrate"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.94"
 description = "A migration tool and library for ScyllaDB"

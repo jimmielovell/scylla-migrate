@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.2.2] - 2026-12-31
+
+### Added
+
+- `MigrateError::LockLost`, returned when the distributed lock is lost during a run. Exhaustive matches on `MigrateError` need a new arm.
+- `--tablets <BOOL>` for `run`, `resolve`, and `baseline`, and `--lock` / `--lock-ttl` / `--lock-wait` for `resolve` and `baseline`.
+
+### Changed
+
+- All migrations are checked before the first one executes; previously, earlier pending migrations were applied before a later checksum mismatch, dirty record, or parse error was reported.
+- A dirty record now blocks `run` and `validate`, and shows as `dirty` in `status`, even if its migration file is missing.
+- Tracking table consistency defaults to `QUORUM` when locking is enabled.
+- `baseline` and `resolve` hold the lock when `use_lock` is enabled.
+- CLI logs go to stderr instead of stdout.
+
+### Fixed
+
+- Mixed-case tracking keyspace or table names caused every migration to be re-executed on every run. Names are now folded to lowercase.
+- The lock heartbeat did not renew the `owner` column, so the lock expired during runs longer than its TTL.
+- The lock used `LOCAL_SERIAL` consistency, so each datacenter could acquire it independently.
+- `BEGIN BATCH ... APPLY BATCH` blocks were split at their inner semicolons.
+- `SCYLLA_TLS` accepts `1`, `yes`, `on`, and similar values, not only `true` and `false`.
+- An extremely long `lock_wait` caused a panic.
+- A transient error while acquiring the lock, such as a timeout during concurrent schema changes, failed the run immediately. It is now retried.
+- The release workflow runs CI and verifies both crates before publishing.
+
 ## [0.2.1] - 2026-12-31
 
 ### Added
