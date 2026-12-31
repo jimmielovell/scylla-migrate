@@ -12,6 +12,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -50,19 +56,19 @@ jobs:
             scylla-migrate-*.tar.gz.sha256
 
   verify-publish:
-    name: Verify crates.io package
+    name: Verify crates.io packages
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Dry-run package macro crate
-        run: cargo publish -p scylla-migrate-macros --dry-run --locked
+      - name: Dry-run publish of both crates
+        run: cargo publish --workspace --dry-run --locked
 
   publish-release:
     name: Create GitHub Release
-    needs: [build, verify-publish]
+    needs: [ci, build, verify-publish]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
