@@ -38,6 +38,17 @@ pub enum MigrateError {
         reason: String,
     },
 
+    /// The existing tracking table uses an incompatible legacy (e.g. `0.1.x`) schema.
+    #[error(
+        "incompatible migration tracking table schema in {keyspace}.{table}: {details}. \
+         Migrate or recreate {keyspace}.{table} with PRIMARY KEY (version) before running scylla-migrate 0.2+"
+    )]
+    LegacySchemaDetected {
+        keyspace: String,
+        table: String,
+        details: String,
+    },
+
     /// Failed to lex or split a migration's CQL statements.
     #[error("failed to parse CQL in migration {version} ({description}): {reason}")]
     ParseCql {
@@ -52,9 +63,15 @@ pub enum MigrateError {
 
     /// A previously started migration did not finish cleanly and is marked dirty.
     #[error(
-        "migration {version} ({description}) is marked dirty from a previous failed run; resolve manually before retrying"
+        "migration {version} ({description}) is marked dirty from a previous failed run{}; \
+         inspect the schema and run `scylla-migrate resolve --version {version} --mark-applied|--delete`",
+        format_applied_statements(*applied_statements)
     )]
-    DirtyMigration { version: i64, description: String },
+    DirtyMigration {
+        version: i64,
+        description: String,
+        applied_statements: Option<i32>,
+    },
 
     /// A pending migration has a version older than an already-applied migration.
     #[error(
@@ -69,6 +86,10 @@ pub enum MigrateError {
     /// A migration recorded in the database is no longer present in the migration source.
     #[error("applied migration {version} ({description}) is missing from migration source")]
     MissingMigration { version: i64, description: String },
+
+    /// A requested migration version was not found in the migration source.
+    #[error("migration version {version} was not found in migration source")]
+    MigrationNotFound { version: i64 },
 
     /// Another process currently holds the distributed migration lock.
     #[error("could not acquire migration lock in {keyspace}.{table}")]
@@ -99,6 +120,13 @@ pub enum MigrateError {
     /// Waiting for ScyllaDB cluster schema agreement failed or timed out.
     #[error("failed waiting for cluster schema agreement: {0}")]
     SchemaAgreement(#[from] Box<SchemaAgreementError>),
+}
+
+fn format_applied_statements(count: Option<i32>) -> String {
+    match count {
+        Some(n) => format!(" ({n} statement(s) succeeded before failure)"),
+        None => String::new(),
+    }
 }
 
 fn format_query_error(

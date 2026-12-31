@@ -1,9 +1,9 @@
 //! ScyllaDB migration runner library.
 //!
-//! Provides both filesystem-backed and in-memory database migration execution for ScyllaDB,
+//! Provides filesystem-backed and compile-time embedded database migrations for ScyllaDB,
 //! with comment- and quote-aware CQL splitting, checksum drift detection, dirty-state tracking,
-//! configurable keyspace/replication/consistency settings, dry-run support, and optional
-//! LWT-based distributed locking.
+//! configurable keyspace/replication/consistency settings, dry-run/status/validate/resolve/baseline
+//! workflows, and LWT-based distributed locking with retry backoff and TTL heartbeats.
 //!
 //! # Example
 //! ```no_run
@@ -38,14 +38,19 @@ mod migration;
 pub use crate::cql::split_cql_statements;
 pub use crate::error::{MigrateError, Result};
 pub use crate::migration::{AppliedMigration, Migration, parse_migration_filename};
+#[cfg(feature = "macros")]
+pub use scylla_migrate_macros::migrate;
 
 use crate::cql::{validate_cql_identifier, validate_datacenter_name};
-use futures::TryStreamExt;
+use futures::future::{Either, select};
+use futures::{TryStreamExt, pin_mut};
 use scylla::client::session::Session;
 use scylla::statement::{Consistency, Statement};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::fs;
 use tracing::{debug, info, warn};
 
@@ -157,6 +162,7 @@ pub enum OutOfOrderPolicy {
 
 /// Summary of actions taken (or planned, in dry-run mode) by [`Migrator::run`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MigrationReport {
     /// Migration versions newly applied during this run.
     pub applied: Vec<i64>,
@@ -168,6 +174,70 @@ pub struct MigrationReport {
     pub missing_from_source: Vec<i64>,
     /// Whether this report was produced by a dry run without modifying the database.
     pub dry_run: bool,
+}
+
+/// Current state of a migration as reported by [`Migrator::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum MigrationState {
+    /// Applied and matching the current source checksum.
+    Applied,
+    /// Present in source but not yet recorded in ScyllaDB.
+    Pending,
+    /// Started applying in a previous run and failed before completion.
+    Dirty,
+    /// Recorded in ScyllaDB, but the source file's checksum has changed.
+    ChecksumMismatch,
+    /// Recorded in ScyllaDB, but no longer present in the migration source.
+    MissingFromSource,
+}
+
+impl std::fmt::Display for MigrationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Applied => "applied",
+            Self::Pending => "pending",
+            Self::Dirty => "dirty",
+            Self::ChecksumMismatch => "checksum-mismatch",
+            Self::MissingFromSource => "missing",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Status record for a single migration returned by [`Migrator::status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct MigrationStatusEntry {
+    /// Numeric migration version.
+    pub version: i64,
+    /// Migration description.
+    pub description: String,
+    /// Classification of the migration relative to database state.
+    pub state: MigrationState,
+    /// RFC 3339 UTC timestamp when the migration was last recorded, if applied.
+    pub applied_at: Option<String>,
+    /// Wall-clock duration of the migration in milliseconds, if recorded.
+    pub execution_time_ms: Option<i64>,
+    /// Number of CQL statements completed, if recorded.
+    pub applied_statements: Option<i32>,
+}
+
+/// Validates all `.cql` migration files in `dir` offline (without connecting to ScyllaDB).
+///
+/// Checks filename syntax, duplicate versions, and CQL statement lexing for every migration.
+///
+/// # Errors
+/// Returns an error if reading files fails, any filename or CQL script is invalid,
+/// or duplicate versions exist.
+pub async fn validate_directory(dir: impl AsRef<Path>) -> Result<Vec<Migration>> {
+    let mut migrations = load_migrations_from_dir(dir.as_ref()).await?;
+    validate_and_sort_migrations(&mut migrations)?;
+    for migration in &migrations {
+        let _ = migration.statements()?;
+    }
+    Ok(migrations)
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +263,7 @@ pub struct MigratorBuilder<'a> {
     await_schema_agreement: bool,
     use_lock: bool,
     lock_ttl_seconds: i32,
+    lock_wait: Duration,
     dry_run: bool,
 }
 
@@ -213,6 +284,7 @@ impl<'a> MigratorBuilder<'a> {
             await_schema_agreement: true,
             use_lock: false,
             lock_ttl_seconds: DEFAULT_LOCK_TTL_SECONDS,
+            lock_wait: Duration::ZERO,
             dry_run: false,
         }
     }
@@ -317,9 +389,19 @@ impl<'a> MigratorBuilder<'a> {
     }
 
     /// Sets the lease TTL (in seconds) for the LWT distributed lock (default: `300`).
+    ///
+    /// While migrations execute, a background heartbeat refreshes the TTL every `ttl / 3` seconds.
     #[must_use]
     pub fn lock_ttl_seconds(mut self, seconds: i32) -> Self {
         self.lock_ttl_seconds = seconds;
+        self
+    }
+
+    /// Sets how long to retry with jittered exponential backoff when another instance holds the
+    /// distributed lock (default: `Duration::ZERO`, i.e., fail immediately).
+    #[must_use]
+    pub fn lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
         self
     }
 
@@ -391,6 +473,7 @@ impl<'a> MigratorBuilder<'a> {
             await_schema_agreement: self.await_schema_agreement,
             use_lock: self.use_lock,
             lock_ttl_seconds: self.lock_ttl_seconds,
+            lock_wait: self.lock_wait,
             dry_run: self.dry_run,
         })
     }
@@ -413,6 +496,7 @@ pub struct Migrator<'a> {
     await_schema_agreement: bool,
     use_lock: bool,
     lock_ttl_seconds: i32,
+    lock_wait: Duration,
     dry_run: bool,
 }
 
@@ -486,6 +570,53 @@ impl<'a> Migrator<'a> {
         Ok(pager.try_next().await.map_err(Box::new)?.is_some())
     }
 
+    /// Inspects `system_schema.columns` for an existing tracking table to catch incompatible
+    /// `0.1.x` schemas (`PRIMARY KEY (version, checksum)` or missing `dirty` column) before
+    /// issuing queries against it. Returns the set of existing column names.
+    async fn inspect_tracking_table_columns(&self) -> Result<BTreeSet<String>> {
+        let cql = "SELECT column_name, kind FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?";
+        let mut rows = self
+            .session
+            .query_iter(cql, (&self.keyspace, &self.table))
+            .await
+            .map_err(Box::new)?
+            .rows_stream::<(String, String)>()?;
+
+        let mut columns = BTreeSet::new();
+        let mut clustering_cols = Vec::new();
+        while let Some((col_name, kind)) = rows.try_next().await.map_err(Box::new)? {
+            if kind == "clustering" {
+                clustering_cols.push(col_name.clone());
+            }
+            columns.insert(col_name);
+        }
+
+        if columns.is_empty() {
+            return Ok(columns);
+        }
+
+        if !clustering_cols.is_empty() {
+            return Err(MigrateError::LegacySchemaDetected {
+                keyspace: self.keyspace.clone(),
+                table: self.table.clone(),
+                details: format!(
+                    "found clustering column(s) [{}] (legacy 0.1.x schema used PRIMARY KEY (version, checksum))",
+                    clustering_cols.join(", ")
+                ),
+            });
+        }
+
+        if !columns.contains("dirty") {
+            return Err(MigrateError::LegacySchemaDetected {
+                keyspace: self.keyspace.clone(),
+                table: self.table.clone(),
+                details: "missing required 'dirty' boolean column".to_string(),
+            });
+        }
+
+        Ok(columns)
+    }
+
     async fn ensure_keyspace(&self) -> Result<()> {
         if !self.create_keyspace || self.keyspace_exists().await? {
             return Ok(());
@@ -510,15 +641,42 @@ impl<'a> Migrator<'a> {
 
     async fn ensure_migration_table(&self) -> Result<()> {
         if self.table_exists(&self.table).await? {
+            let columns = self.inspect_tracking_table_columns().await?;
+            // Seamlessly add optional diagnostic columns if upgrading an early 0.2 table.
+            for (col, ty) in [
+                ("execution_time_ms", "bigint"),
+                ("applied_statements", "int"),
+            ] {
+                if !columns.contains(col) {
+                    let alter = format!("ALTER TABLE {} ADD {col} {ty}", self.qualified_table());
+                    debug!(table = %self.qualified_table(), column = col, "Adding diagnostic column to tracking table");
+                    self.session
+                        .query_unpaged(alter.as_str(), &[])
+                        .await
+                        .map_err(|err| MigrateError::QueryFailed {
+                            version: None,
+                            description: None,
+                            statement: alter,
+                            source: Box::new(err),
+                        })?;
+                    self.session
+                        .await_schema_agreement()
+                        .await
+                        .map_err(Box::new)?;
+                }
+            }
             return Ok(());
         }
+
         let cql = format!(
             "CREATE TABLE IF NOT EXISTS {} (\
                 version bigint PRIMARY KEY, \
                 checksum blob, \
                 description text, \
                 applied_at timestamp, \
-                dirty boolean\
+                dirty boolean, \
+                execution_time_ms bigint, \
+                applied_statements int\
             )",
             self.qualified_table()
         );
@@ -569,8 +727,7 @@ impl<'a> Migrator<'a> {
         Ok(())
     }
 
-    async fn acquire_lock(&self, owner: &str) -> Result<()> {
-        self.ensure_lock_table().await?;
+    async fn try_acquire_lock_once(&self, owner: &str) -> Result<bool> {
         let cql = format!(
             "INSERT INTO {} (lock_id, owner, acquired_at) VALUES (0, ?, ?) IF NOT EXISTS USING TTL ?",
             self.qualified_lock_table()
@@ -587,7 +744,7 @@ impl<'a> Migrator<'a> {
             .map_err(|err| MigrateError::QueryFailed {
                 version: None,
                 description: None,
-                statement: cql.clone(),
+                statement: cql,
                 source: Box::new(err),
             })?;
 
@@ -608,20 +765,71 @@ impl<'a> Migrator<'a> {
             }
         })?;
 
-        let applied = matches!(
+        Ok(matches!(
             row.columns.first(),
             Some(Some(scylla::value::CqlValue::Boolean(true)))
-        );
+        ))
+    }
 
-        if applied {
-            debug!(owner, table = %self.qualified_lock_table(), "Acquired migration lock");
-            return Ok(());
+    async fn acquire_lock(&self, owner: &str) -> Result<()> {
+        self.ensure_lock_table().await?;
+        let deadline = Instant::now() + self.lock_wait;
+        let mut attempt: u32 = 0;
+
+        loop {
+            if self.try_acquire_lock_once(owner).await? {
+                debug!(owner, table = %self.qualified_lock_table(), "Acquired migration lock");
+                return Ok(());
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(MigrateError::LockAcquisitionFailed {
+                    keyspace: self.keyspace.clone(),
+                    table: format!("{}_lock", self.table),
+                });
+            }
+
+            let delay = lock_backoff_delay(attempt, deadline - now);
+            attempt = attempt.saturating_add(1);
+            debug!(
+                owner,
+                table = %self.qualified_lock_table(),
+                wait_ms = delay.as_millis(),
+                attempt,
+                "Migration lock is held by another instance; backing off"
+            );
+            tokio::time::sleep(delay).await;
         }
+    }
 
-        Err(MigrateError::LockAcquisitionFailed {
-            keyspace: self.keyspace.clone(),
-            table: format!("{}_lock", self.table),
-        })
+    async fn refresh_lock(&self, owner: &str) {
+        let cql = format!(
+            "UPDATE {} USING TTL ? SET acquired_at = ? WHERE lock_id = 0 IF owner = ?",
+            self.qualified_lock_table()
+        );
+        let mut stmt = Statement::new(cql);
+        stmt.set_consistency(self.consistency);
+        match self
+            .session
+            .query_unpaged(
+                stmt,
+                (self.lock_ttl_seconds, OffsetDateTime::now_utc(), owner),
+            )
+            .await
+        {
+            Ok(_) => {
+                debug!(owner, table = %self.qualified_lock_table(), "Refreshed migration lock TTL");
+            }
+            Err(err) => {
+                warn!(
+                    owner,
+                    table = %self.qualified_lock_table(),
+                    error = %err,
+                    "Failed to refresh migration lock TTL"
+                );
+            }
+        }
     }
 
     async fn release_lock(&self, owner: &str) {
@@ -643,9 +851,17 @@ impl<'a> Migrator<'a> {
         }
     }
 
-    async fn record_migration_state(&self, migration: &Migration, dirty: bool) -> Result<()> {
+    async fn record_migration_state(
+        &self,
+        migration: &Migration,
+        dirty: bool,
+        execution_time_ms: Option<i64>,
+        applied_statements: Option<i32>,
+    ) -> Result<()> {
         let cql = format!(
-            "INSERT INTO {} (version, description, checksum, applied_at, dirty) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO {} \
+             (version, description, checksum, applied_at, dirty, execution_time_ms, applied_statements) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
             self.qualified_table()
         );
         let mut stmt = Statement::new(cql.clone());
@@ -660,6 +876,8 @@ impl<'a> Migrator<'a> {
                     migration.checksum.as_ref(),
                     OffsetDateTime::now_utc(),
                     dirty,
+                    execution_time_ms,
+                    applied_statements,
                 ),
             )
             .await
@@ -677,39 +895,96 @@ impl<'a> Migrator<'a> {
     /// Returns an empty map if the tracking table does not yet exist.
     ///
     /// # Errors
-    /// Returns an error if querying or deserializing the tracking table fails.
+    /// Returns [`MigrateError::LegacySchemaDetected`] if an incompatible `0.1.x` table is detected,
+    /// or another error if querying or deserializing the tracking table fails.
     pub async fn applied_migrations(&self) -> Result<BTreeMap<i64, AppliedMigration>> {
         if !self.table_exists(&self.table).await? {
             return Ok(BTreeMap::new());
         }
 
-        let cql = format!(
-            "SELECT version, checksum, description, dirty FROM {}",
-            self.qualified_table()
-        );
-        let mut stmt = Statement::new(cql);
-        stmt.set_consistency(self.consistency);
-
-        let mut rows_stream = self
-            .session
-            .query_iter(stmt, ())
-            .await
-            .map_err(Box::new)?
-            .rows_stream::<(i64, Vec<u8>, String, Option<bool>)>()?;
+        let columns = self.inspect_tracking_table_columns().await?;
+        let has_diagnostics =
+            columns.contains("execution_time_ms") && columns.contains("applied_statements");
 
         let mut map = BTreeMap::new();
-        while let Some((version, checksum, description, dirty)) =
-            rows_stream.try_next().await.map_err(Box::new)?
-        {
-            map.insert(
-                version,
-                AppliedMigration {
-                    version,
-                    checksum,
-                    description,
-                    dirty: dirty.unwrap_or(false),
-                },
+
+        if has_diagnostics {
+            let cql = format!(
+                "SELECT version, checksum, description, applied_at, dirty, execution_time_ms, applied_statements FROM {}",
+                self.qualified_table()
             );
+            let mut stmt = Statement::new(cql);
+            stmt.set_consistency(self.consistency);
+
+            let mut rows_stream = self
+                .session
+                .query_iter(stmt, ())
+                .await
+                .map_err(Box::new)?
+                .rows_stream::<(
+                    i64,
+                    Vec<u8>,
+                    String,
+                    Option<OffsetDateTime>,
+                    Option<bool>,
+                    Option<i64>,
+                    Option<i32>,
+                )>()?;
+
+            while let Some((
+                version,
+                checksum,
+                description,
+                applied_at,
+                dirty,
+                execution_time_ms,
+                applied_statements,
+            )) = rows_stream.try_next().await.map_err(Box::new)?
+            {
+                map.insert(
+                    version,
+                    AppliedMigration {
+                        version,
+                        checksum,
+                        description,
+                        applied_at,
+                        dirty: dirty.unwrap_or(false),
+                        execution_time_ms,
+                        applied_statements,
+                    },
+                );
+            }
+        } else {
+            let cql = format!(
+                "SELECT version, checksum, description, applied_at, dirty FROM {}",
+                self.qualified_table()
+            );
+            let mut stmt = Statement::new(cql);
+            stmt.set_consistency(self.consistency);
+
+            let mut rows_stream = self
+                .session
+                .query_iter(stmt, ())
+                .await
+                .map_err(Box::new)?
+                .rows_stream::<(i64, Vec<u8>, String, Option<OffsetDateTime>, Option<bool>)>()?;
+
+            while let Some((version, checksum, description, applied_at, dirty)) =
+                rows_stream.try_next().await.map_err(Box::new)?
+            {
+                map.insert(
+                    version,
+                    AppliedMigration {
+                        version,
+                        checksum,
+                        description,
+                        applied_at,
+                        dirty: dirty.unwrap_or(false),
+                        execution_time_ms: None,
+                        applied_statements: None,
+                    },
+                );
+            }
         }
 
         Ok(map)
@@ -730,6 +1005,221 @@ impl<'a> Migrator<'a> {
 
         validate_and_sort_migrations(&mut migrations)?;
         Ok(migrations)
+    }
+
+    /// Returns a sorted status listing of all migrations from both the source and ScyllaDB.
+    ///
+    /// Read-only: does not create keyspaces, tables, or modify database state.
+    ///
+    /// # Errors
+    /// Returns an error if loading source migrations or querying the tracking table fails.
+    pub async fn status(&self) -> Result<Vec<MigrationStatusEntry>> {
+        let migrations = self.load_migrations().await?;
+        let applied = self.applied_migrations().await?;
+
+        let source_map: BTreeMap<i64, &Migration> =
+            migrations.iter().map(|m| (m.version, m)).collect();
+        let all_versions: BTreeSet<i64> = source_map
+            .keys()
+            .copied()
+            .chain(applied.keys().copied())
+            .collect();
+
+        let mut entries = Vec::with_capacity(all_versions.len());
+        for version in all_versions {
+            match (source_map.get(&version), applied.get(&version)) {
+                (Some(src), Some(app)) => {
+                    let state = if app.dirty {
+                        MigrationState::Dirty
+                    } else if app.checksum.as_slice() == src.checksum.as_ref() {
+                        MigrationState::Applied
+                    } else {
+                        MigrationState::ChecksumMismatch
+                    };
+                    entries.push(MigrationStatusEntry {
+                        version,
+                        description: src.description.to_string(),
+                        state,
+                        applied_at: format_applied_at(app.applied_at),
+                        execution_time_ms: app.execution_time_ms,
+                        applied_statements: app.applied_statements,
+                    });
+                }
+                (Some(src), None) => {
+                    entries.push(MigrationStatusEntry {
+                        version,
+                        description: src.description.to_string(),
+                        state: MigrationState::Pending,
+                        applied_at: None,
+                        execution_time_ms: None,
+                        applied_statements: None,
+                    });
+                }
+                (None, Some(app)) => {
+                    entries.push(MigrationStatusEntry {
+                        version,
+                        description: app.description.clone(),
+                        state: MigrationState::MissingFromSource,
+                        applied_at: format_applied_at(app.applied_at),
+                        execution_time_ms: app.execution_time_ms,
+                        applied_statements: app.applied_statements,
+                    });
+                }
+                (None, None) => unreachable!("version came from union of source and applied"),
+            }
+        }
+
+        Ok(entries)
+    }
+
+    /// Validates all source migrations (filenames, duplicates, CQL lexing) and verifies
+    /// database integrity (dirty state, checksums, out-of-order, missing migrations).
+    ///
+    /// Read-only: does not modify the database.
+    ///
+    /// # Errors
+    /// Returns the first validation error encountered.
+    pub async fn validate(&self) -> Result<Vec<MigrationStatusEntry>> {
+        let migrations = self.load_migrations().await?;
+        for m in &migrations {
+            let _ = m.statements()?;
+        }
+
+        let applied = self.applied_migrations().await?;
+        let source_versions: HashMap<i64, &Migration> =
+            migrations.iter().map(|m| (m.version, m)).collect();
+
+        for app in applied.values() {
+            if !source_versions.contains_key(&app.version) && self.fail_on_missing {
+                return Err(MigrateError::MissingMigration {
+                    version: app.version,
+                    description: app.description.clone(),
+                });
+            }
+        }
+
+        let latest_applied = applied.keys().next_back().copied();
+
+        for migration in &migrations {
+            if let Some(app) = applied.get(&migration.version) {
+                if app.dirty {
+                    return Err(MigrateError::DirtyMigration {
+                        version: migration.version,
+                        description: migration.description.to_string(),
+                        applied_statements: app.applied_statements,
+                    });
+                }
+                if app.checksum.as_slice() != migration.checksum.as_ref()
+                    && self.checksum_mismatch == ChecksumMismatchPolicy::Error
+                {
+                    return Err(MigrateError::ChecksumMismatch {
+                        version: migration.version,
+                        description: migration.description.to_string(),
+                    });
+                }
+            } else if self.out_of_order == OutOfOrderPolicy::Error
+                && let Some(latest) = latest_applied
+                && migration.version < latest
+            {
+                return Err(MigrateError::OutOfOrderMigration {
+                    version: migration.version,
+                    description: migration.description.to_string(),
+                    latest_applied: latest,
+                });
+            }
+        }
+
+        self.status().await
+    }
+
+    /// Marks `version` as cleanly applied (`dirty = false`) using the current source migration's
+    /// checksum and description.
+    ///
+    /// Use this after manually completing or fixing a migration that failed midway.
+    ///
+    /// # Errors
+    /// Returns [`MigrateError::MigrationNotFound`] if `version` does not exist in the migration source,
+    /// or a database error if updating the tracking table fails.
+    pub async fn resolve_mark_applied(&self, version: i64) -> Result<()> {
+        self.ensure_keyspace().await?;
+        self.ensure_migration_table().await?;
+
+        let migrations = self.load_migrations().await?;
+        let migration = migrations
+            .iter()
+            .find(|m| m.version == version)
+            .ok_or(MigrateError::MigrationNotFound { version })?;
+
+        let count = i32::try_from(migration.statements()?.len()).unwrap_or(i32::MAX);
+        self.record_migration_state(migration, false, Some(0), Some(count))
+            .await?;
+        info!(
+            version = migration.version,
+            description = %migration.description,
+            "Marked migration as applied"
+        );
+        Ok(())
+    }
+
+    /// Deletes the tracking record for `version` from the migrations table.
+    ///
+    /// Use this after manually reverting partial changes from a dirty migration so it can be re-run.
+    ///
+    /// # Errors
+    /// Returns an error if the tracking table schema is incompatible or the `DELETE` fails.
+    pub async fn resolve_delete(&self, version: i64) -> Result<()> {
+        if !self.table_exists(&self.table).await? {
+            return Ok(());
+        }
+        let _ = self.inspect_tracking_table_columns().await?;
+
+        let cql = format!("DELETE FROM {} WHERE version = ?", self.qualified_table());
+        let mut stmt = Statement::new(cql.clone());
+        stmt.set_consistency(self.consistency);
+        self.session
+            .query_unpaged(stmt, (version,))
+            .await
+            .map_err(|err| MigrateError::QueryFailed {
+                version: Some(version),
+                description: None,
+                statement: cql,
+                source: Box::new(err),
+            })?;
+        info!(version, "Deleted migration tracking record");
+        Ok(())
+    }
+
+    /// Records all unapplied source migrations with `version <= target_version` as applied without
+    /// executing their CQL statements.
+    ///
+    /// Useful when adopting `scylla-migrate` on an existing ScyllaDB cluster. Returns the list of
+    /// newly baselined version numbers.
+    ///
+    /// # Errors
+    /// Returns an error if loading migrations, initializing the tracking table, or recording rows fails.
+    pub async fn baseline(&self, target_version: i64) -> Result<Vec<i64>> {
+        self.ensure_keyspace().await?;
+        self.ensure_migration_table().await?;
+
+        let migrations = self.load_migrations().await?;
+        let applied = self.applied_migrations().await?;
+        let mut baselined = Vec::new();
+
+        for migration in migrations {
+            if migration.version > target_version || applied.contains_key(&migration.version) {
+                continue;
+            }
+            self.record_migration_state(&migration, false, Some(0), Some(0))
+                .await?;
+            info!(
+                version = migration.version,
+                description = %migration.description,
+                "Baselined migration"
+            );
+            baselined.push(migration.version);
+        }
+
+        Ok(baselined)
     }
 
     /// Runs all pending migrations and returns a [`MigrationReport`].
@@ -760,7 +1250,26 @@ impl<'a> Migrator<'a> {
             None
         };
 
-        let result = self.run_inner().await;
+        let result = if let Some(ref owner) = lock_owner {
+            let refresh_secs = u64::try_from((self.lock_ttl_seconds / 3).max(1)).unwrap_or(1);
+            let run_fut = self.run_inner();
+            let heartbeat_fut = async {
+                let mut interval = tokio::time::interval(Duration::from_secs(refresh_secs));
+                interval.tick().await; // skip immediate tick
+                loop {
+                    interval.tick().await;
+                    self.refresh_lock(owner).await;
+                }
+            };
+            pin_mut!(run_fut);
+            pin_mut!(heartbeat_fut);
+            match select(run_fut, heartbeat_fut).await {
+                Either::Left((res, _)) => res,
+                Either::Right(((), _)) => unreachable!("heartbeat loop never terminates"),
+            }
+        } else {
+            self.run_inner().await
+        };
 
         if let Some(owner) = lock_owner {
             self.release_lock(&owner).await;
@@ -808,6 +1317,7 @@ impl<'a> Migrator<'a> {
                     return Err(MigrateError::DirtyMigration {
                         version: migration.version,
                         description: migration.description.to_string(),
+                        applied_statements: applied.applied_statements,
                     });
                 }
 
@@ -867,30 +1377,81 @@ impl<'a> Migrator<'a> {
                 continue;
             }
 
+            let started = Instant::now();
+
             // Mark dirty before running non-transactional CQL statements.
-            self.record_migration_state(&migration, true).await?;
-            let count = migration
-                .execute_statements(self.session, &statements, self.await_schema_agreement)
+            self.record_migration_state(&migration, true, None, Some(0))
                 .await?;
-            self.record_migration_state(&migration, false).await?;
 
-            info!(
-                version = migration.version,
-                description = %migration.description,
-                statements = count,
-                reapply = is_reapply,
-                "Applied migration"
-            );
+            match migration
+                .execute_statements(self.session, &statements, self.await_schema_agreement)
+                .await
+            {
+                Ok(count) => {
+                    let elapsed_ms =
+                        i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    let stmt_count = i32::try_from(count).unwrap_or(i32::MAX);
+                    self.record_migration_state(
+                        &migration,
+                        false,
+                        Some(elapsed_ms),
+                        Some(stmt_count),
+                    )
+                    .await?;
 
-            if is_reapply {
-                report.reapplied.push(migration.version);
-            } else {
-                report.applied.push(migration.version);
+                    info!(
+                        version = migration.version,
+                        description = %migration.description,
+                        statements = count,
+                        elapsed_ms,
+                        reapply = is_reapply,
+                        "Applied migration"
+                    );
+
+                    if is_reapply {
+                        report.reapplied.push(migration.version);
+                    } else {
+                        report.applied.push(migration.version);
+                    }
+                }
+                Err((succeeded_before_err, err)) => {
+                    let elapsed_ms =
+                        i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    let stmt_count = i32::try_from(succeeded_before_err).unwrap_or(i32::MAX);
+                    if let Err(record_err) = self
+                        .record_migration_state(
+                            &migration,
+                            true,
+                            Some(elapsed_ms),
+                            Some(stmt_count),
+                        )
+                        .await
+                    {
+                        warn!(
+                            version = migration.version,
+                            error = %record_err,
+                            "Failed to update dirty migration diagnostics after execution error"
+                        );
+                    }
+                    return Err(err);
+                }
             }
         }
 
         Ok(report)
     }
+}
+
+fn format_applied_at(ts: Option<OffsetDateTime>) -> Option<String> {
+    ts.and_then(|dt| dt.format(&Rfc3339).ok())
+}
+
+fn lock_backoff_delay(attempt: u32, remaining: Duration) -> Duration {
+    // Exponential backoff starting at 200ms, capped at 5s, with lightweight jitter.
+    let exp_ms = 200u64.saturating_mul(1u64 << attempt.min(5)).min(5_000);
+    let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let jitter_ms = u64::try_from(nanos.rem_euclid(150)).unwrap_or(0);
+    Duration::from_millis(exp_ms.saturating_add(jitter_ms)).min(remaining)
 }
 
 async fn load_migrations_from_dir(dir: &Path) -> Result<Vec<Migration>> {
@@ -982,6 +1543,7 @@ fn validate_and_sort_migrations(migrations: &mut [Migration]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDir(PathBuf);
@@ -1155,6 +1717,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lock_backoff_respects_remaining_budget() {
+        let short = Duration::from_millis(50);
+        assert!(lock_backoff_delay(3, short) <= short);
+        let long = Duration::from_secs(60);
+        let d = lock_backoff_delay(10, long);
+        assert!(d >= Duration::from_secs(5) && d <= Duration::from_millis(5_150));
+    }
+
     #[tokio::test]
     async fn load_migrations_sorts_and_rejects_duplicates() {
         let dir = TempDir::new("sort_and_dup");
@@ -1168,11 +1739,9 @@ mod tests {
             "CREATE TABLE ks.a (id int PRIMARY KEY);",
         )
         .unwrap();
-        // Non-CQL files are ignored.
         std::fs::write(dir.path().join("README.txt"), "ignored").unwrap();
 
-        let mut loaded = load_migrations_from_dir(dir.path()).await.unwrap();
-        validate_and_sort_migrations(&mut loaded).unwrap();
+        let loaded = validate_directory(dir.path()).await.unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].version, 20261231120001);
         assert_eq!(loaded[0].description, "first");
@@ -1185,11 +1754,28 @@ mod tests {
             "CREATE TABLE ks.c (id int PRIMARY KEY);",
         )
         .unwrap();
-        let mut loaded_dup = load_migrations_from_dir(dir.path()).await.unwrap();
-        let err = validate_and_sort_migrations(&mut loaded_dup).unwrap_err();
+        let err = validate_directory(dir.path()).await.unwrap_err();
         assert!(matches!(
             err,
             MigrateError::DuplicateVersion {
+                version: 20261231120001,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn validate_directory_catches_invalid_cql() {
+        let dir = TempDir::new("invalid_cql");
+        std::fs::write(
+            dir.path().join("20261231120001_broken.cql"),
+            "INSERT INTO ks.t (k) VALUES ('unterminated;",
+        )
+        .unwrap();
+        let err = validate_directory(dir.path()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            MigrateError::ParseCql {
                 version: 20261231120001,
                 ..
             }
@@ -1221,5 +1807,47 @@ mod tests {
         let missing = std::env::temp_dir().join("scylla_migrate_definitely_missing_dir_9999");
         let err = load_migrations_from_dir(&missing).await.unwrap_err();
         assert!(matches!(err, MigrateError::Io { .. }));
+    }
+
+    proptest! {
+        #[test]
+        fn split_cql_never_panics_on_arbitrary_input(s in "\\PC{0,256}") {
+            let _ = split_cql_statements(&s);
+        }
+
+        #[test]
+        fn split_cql_never_panics_on_cql_tokens(
+            tokens in prop::collection::vec(
+                prop_oneof![
+                    Just("--"), Just("//"), Just("/*"), Just("*/"),
+                    Just("'"), Just("''"), Just("\""), Just("\"\""),
+                    Just("$$"), Just(";"), Just("\n"), Just("\r\n"),
+                    Just(" "), Just("SELECT 1"), Just("é"), Just("\u{FEFF}"),
+                ],
+                0..40,
+            )
+        ) {
+            let script = tokens.concat();
+            let _ = split_cql_statements(&script);
+        }
+
+        #[test]
+        fn parse_filename_round_trips_valid_names(
+            version in 0_i64..=99_999_999_999_999_i64,
+            desc in "[a-zA-Z0-9_-]{1,32}",
+        ) {
+            let filename = format!("{version}_{desc}.cql");
+            let parsed = parse_migration_filename(&filename).expect("valid filename");
+            prop_assert_eq!(parsed, (version, desc));
+        }
+
+        #[test]
+        fn checksum_is_invariant_to_crlf_vs_lf(lines in prop::collection::vec("[a-zA-Z0-9 ;()']{0,40}", 1..10)) {
+            let lf = lines.join("\n");
+            let crlf = lines.join("\r\n");
+            let m1 = Migration::new(1, "test", lf);
+            let m2 = Migration::new(1, "test", crlf);
+            prop_assert_eq!(m1.checksum, m2.checksum);
+        }
     }
 }

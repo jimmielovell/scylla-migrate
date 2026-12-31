@@ -4,6 +4,7 @@ use scylla::client::session::Session;
 use sha2::{Digest, Sha384};
 use std::borrow::Cow;
 use std::path::Path;
+use time::OffsetDateTime;
 use tracing::warn;
 
 /// Represents a single database migration.
@@ -57,12 +58,16 @@ impl Migration {
     }
 
     /// Executes all parsed CQL statements sequentially against `session`.
+    ///
+    /// On error, returns `(succeeded_count, error)` so callers can record how many
+    /// statements completed before failure.
     pub(crate) async fn execute_statements(
         &self,
         session: &Session,
         statements: &[String],
         await_schema_agreement: bool,
-    ) -> Result<usize> {
+    ) -> std::result::Result<usize, (usize, MigrateError)> {
+        let mut completed = 0usize;
         for stmt in statements {
             if starts_with_use_statement(stmt) {
                 warn!(
@@ -72,22 +77,26 @@ impl Migration {
                 );
             }
 
-            session
-                .query_unpaged(stmt.as_str(), &[])
-                .await
-                .map_err(|err| MigrateError::QueryFailed {
-                    version: Some(self.version),
-                    description: Some(self.description.to_string()),
-                    statement: stmt.clone(),
-                    source: Box::new(err),
-                })?;
-
-            if await_schema_agreement {
-                session.await_schema_agreement().await.map_err(Box::new)?;
+            if let Err(err) = session.query_unpaged(stmt.as_str(), &[]).await {
+                return Err((
+                    completed,
+                    MigrateError::QueryFailed {
+                        version: Some(self.version),
+                        description: Some(self.description.to_string()),
+                        statement: stmt.clone(),
+                        source: Box::new(err),
+                    },
+                ));
             }
+
+            if await_schema_agreement && let Err(err) = session.await_schema_agreement().await {
+                return Err((completed + 1, MigrateError::SchemaAgreement(Box::new(err))));
+            }
+
+            completed += 1;
         }
 
-        Ok(statements.len())
+        Ok(completed)
     }
 }
 
@@ -100,8 +109,14 @@ pub struct AppliedMigration {
     pub checksum: Vec<u8>,
     /// Description recorded for the migration.
     pub description: String,
+    /// UTC timestamp when the migration was last recorded.
+    pub applied_at: Option<OffsetDateTime>,
     /// Whether the migration started executing without finishing cleanly.
     pub dirty: bool,
+    /// Elapsed wall-clock execution time in milliseconds, if recorded.
+    pub execution_time_ms: Option<i64>,
+    /// Number of CQL statements completed before finishing or failing, if recorded.
+    pub applied_statements: Option<i32>,
 }
 
 /// Parses a migration filename of the form `<version>_<description>.cql`.
