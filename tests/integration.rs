@@ -347,3 +347,37 @@ async fn baseline_and_legacy_0_1_schema_detection() {
     drop_keyspace(&session, &ks_base).await;
     drop_keyspace(&session, &ks_legacy).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a running ScyllaDB instance (SCYLLA_URI)"]
+async fn batch_blocks_execute_as_one_statement() {
+    let session = connect_test_session().await;
+    let ks = unique_keyspace("batch");
+    let migrator = Migrator::builder(&session)
+        .migrations(vec![Migration::new(
+            1,
+            "batch",
+            format!(
+                "CREATE TABLE {ks}.t (id int PRIMARY KEY, v text);\n\
+                 BEGIN BATCH\n\
+                 INSERT INTO {ks}.t (id, v) VALUES (1, 'a;b');\n\
+                 INSERT INTO {ks}.t (id, v) VALUES (2, 'c');\n\
+                 APPLY BATCH;"
+            ),
+        )])
+        .keyspace(&ks)
+        .build()
+        .unwrap();
+
+    assert_eq!(migrator.run().await.unwrap().applied, vec![1]);
+    let rows = session
+        .query_unpaged(format!("SELECT id FROM {ks}.t"), &[])
+        .await
+        .unwrap()
+        .into_rows_result()
+        .unwrap()
+        .rows_num();
+    assert_eq!(rows, 2);
+
+    drop_keyspace(&session, &ks).await;
+}

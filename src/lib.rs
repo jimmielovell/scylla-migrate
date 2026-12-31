@@ -1622,6 +1622,33 @@ mod tests {
     }
 
     #[test]
+    fn split_cql_keeps_batch_blocks_whole() {
+        for begin in [
+            "BEGIN BATCH",
+            "begin unlogged batch",
+            "BEGIN /* c; */ COUNTER BATCH USING TIMESTAMP 1",
+        ] {
+            let block = format!(
+                "{begin} INSERT INTO ks.t (k) VALUES ('a;b'); -- note; here\n DELETE FROM ks.t WHERE k = 'x'; APPLY BATCH"
+            );
+            let script = format!("SELECT 1; {block}; SELECT 2;");
+            assert_eq!(
+                split_cql_statements(&script).expect("valid CQL"),
+                vec!["SELECT 1", block.as_str(), "SELECT 2"]
+            );
+        }
+
+        // Words that merely look like batch keywords do not affect splitting.
+        assert_eq!(
+            split_cql_statements("CREATE TABLE ks.batch (apply int PRIMARY KEY); SELECT 1;")
+                .expect("valid CQL")
+                .len(),
+            2
+        );
+        assert!(split_cql_statements("BEGIN BATCH DELETE FROM ks.t WHERE k = 1;").is_err());
+    }
+
+    #[test]
     fn detect_use_statement_ignores_leading_comments() {
         assert!(cql::starts_with_use_statement("-- comment\n  USE my_ks"));
         assert!(cql::starts_with_use_statement("/* hi */ use \"MyKs\""));
@@ -1824,7 +1851,7 @@ mod tests {
                     Just("--"), Just("//"), Just("/*"), Just("*/"),
                     Just("'"), Just("''"), Just("\""), Just("\"\""),
                     Just("$$"), Just(";"), Just("\n"), Just("\r\n"),
-                    Just(" "), Just("SELECT 1"), Just("é"), Just("\u{FEFF}"),
+                    Just(" "), Just("BEGIN"), Just("BATCH"), Just("APPLY"), Just("SELECT 1"), Just("é"), Just("\u{FEFF}"),
                 ],
                 0..40,
             )

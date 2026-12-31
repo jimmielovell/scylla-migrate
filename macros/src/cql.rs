@@ -8,19 +8,22 @@ use std::borrow::Cow;
 /// - Single-quoted string literals (`'...'` with `''` escapes)
 /// - Double-quoted identifiers (`"..."` with `""` escapes)
 /// - Dollar-quoted string literals (`$$...$$`)
+/// - `BEGIN [UNLOGGED | COUNTER] BATCH ... APPLY BATCH` blocks, which are kept as one statement
+///   even when their inner statements are separated by semicolons
 ///
 /// Empty segments and comment-only segments (including trailing comments after the
 /// final semicolon) are omitted so they are never sent to ScyllaDB.
 ///
 /// # Errors
-/// Returns an error message if a block comment, quoted identifier, or string literal
-/// is unterminated.
+/// Returns an error message if a block comment, quoted identifier, string literal, or
+/// `BATCH` block is unterminated.
 pub fn split_cql_statements(input: &str) -> Result<Vec<String>, String> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut statements = Vec::new();
     let mut stmt_start = 0;
     let mut has_code = false;
+    let mut batch = BatchTracker::default();
     let mut i = 0;
 
     while i < len {
@@ -123,8 +126,12 @@ pub fn split_cql_statements(input: &str) -> Result<Vec<String>, String> {
             continue;
         }
 
-        // Statement terminator: ;
+        // Statement terminator: ; (unless it separates statements inside a BATCH block)
         if bytes[i] == b';' {
+            if batch.is_open() {
+                i += 1;
+                continue;
+            }
             if has_code {
                 let stmt = trim_statement(&input[stmt_start..i]);
                 if !stmt.is_empty() {
@@ -133,7 +140,19 @@ pub fn split_cql_statements(input: &str) -> Result<Vec<String>, String> {
             }
             stmt_start = i + 1;
             has_code = false;
+            batch = BatchTracker::default();
             i += 1;
+            continue;
+        }
+
+        // Bare word: keyword, unquoted identifier, or number
+        if is_word_byte(bytes[i]) {
+            has_code = true;
+            let word_start = i;
+            while i < len && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            batch.observe_word(&input[word_start..i]);
             continue;
         }
 
@@ -145,6 +164,10 @@ pub fn split_cql_statements(input: &str) -> Result<Vec<String>, String> {
         i += ch.len_utf8();
     }
 
+    if batch.is_open() {
+        return Err("unterminated BATCH block (missing APPLY BATCH)".to_string());
+    }
+
     if has_code {
         let stmt = trim_statement(&input[stmt_start..]);
         if !stmt.is_empty() {
@@ -153,6 +176,39 @@ pub fn split_cql_statements(input: &str) -> Result<Vec<String>, String> {
     }
 
     Ok(statements)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Tracks whether the statement being scanned is a `BATCH` block still waiting for `APPLY BATCH`.
+#[derive(Default)]
+struct BatchTracker {
+    words_seen: usize,
+    starts_with_begin: bool,
+    in_batch: bool,
+    previous_was_apply: bool,
+    applied: bool,
+}
+
+impl BatchTracker {
+    fn observe_word(&mut self, word: &str) {
+        let is_batch = word.eq_ignore_ascii_case("batch");
+        if self.words_seen == 0 {
+            self.starts_with_begin = word.eq_ignore_ascii_case("begin");
+        } else if self.words_seen <= 2 && self.starts_with_begin && is_batch {
+            // BEGIN BATCH, BEGIN UNLOGGED BATCH, or BEGIN COUNTER BATCH
+            self.in_batch = true;
+        }
+        self.applied = self.in_batch && self.previous_was_apply && is_batch;
+        self.previous_was_apply = word.eq_ignore_ascii_case("apply");
+        self.words_seen = self.words_seen.saturating_add(1);
+    }
+
+    fn is_open(&self) -> bool {
+        self.in_batch && !self.applied
+    }
 }
 
 fn trim_statement(s: &str) -> &str {

@@ -47,7 +47,7 @@ impl Migration {
     ///
     /// # Errors
     /// Returns [`MigrateError::ParseCql`] if the script contains an unterminated
-    /// string literal, quoted identifier, or block comment.
+    /// string literal, quoted identifier, block comment, or `BATCH` block.
     pub fn statements(&self) -> Result<Vec<String>> {
         split_cql_statements(&self.cql).map_err(|reason| MigrateError::ParseCql {
             version: self.version,
